@@ -35,6 +35,7 @@ SX126xInterface::SX126xInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, R
 /// \return true if initialisation succeeded.
 bool SX126xInterface::init()
 {
+    RadioLibInterface::init();
 
 // Typically, the RF switch on SX126x boards is controlled by two signals, which are negations of each other (switched RFIO
 // paths). The negation is usually performed in hardware, or (suboptimal design) TXEN and RXEN are the two inputs to this style of
@@ -58,9 +59,9 @@ bool SX126xInterface::init()
 
 #if HAS_LORA_FEM
     loraFEMInterface.init();
-    // Apply saved FEM LNA mode from config
+    // Apply the resolved path's FEM LNA mode
     if (loraFEMInterface.isLnaCanControl()) {
-        loraFEMInterface.setLnaMode(config.lora.fem_lna_mode);
+        loraFEMInterface.setLnaMode((meshtastic_Config_LoRaConfig_FEM_LNA_Mode)getResolvedPath().fem);
     }
 #endif
 
@@ -92,8 +93,6 @@ bool SX126xInterface::init()
 #endif
     setTransmitEnable(false);
 
-    RadioLibInterface::init();
-
     if (!reinitChip())
         return false;
     boundBusyWait();
@@ -122,17 +121,13 @@ bool SX126xInterface::init()
 // reprogrammed. Shared by init() and by reconfigure()'s recovery path.
 bool SX126xInterface::reinitChip()
 {
-    // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
-    // config value, and the recovery path reaches begin() without passing through the params clamp
-    limitPower(SX126X_MAX_POWER);
-    // Make sure we reach the minimum power supported to turn the chip on (-9dBm)
-    if (power < -9)
-        power = -9;
+    // Recovery reaches begin() without the params path, so clamp to the chip's output range here.
+    limitPower(SX126X_MAX_POWER, -9);
 
     // FIXME: May want to set depending on a definition, currently all SX126x variant files use the DC-DC regulator option
     bool useRegulatorLDO = false; // Seems to depend on the connection to pin 9/DCC_SW - if an inductor DCDC?
 
-    int res = beginChip(useRegulatorLDO);
+    int res = worthStarting() ? beginChip(useRegulatorLDO) : RADIOLIB_ERR_CHIP_NOT_FOUND;
     // RadioLib >= 7.5.0 retries on the XTAL inside begin() when the TCXO will not start, and zeroes its own Vref;
     // follow it so logs and later begin() calls reflect the oscillator actually in use.
     if (res == RADIOLIB_ERR_NONE && lora.tcxoVoltage == 0)
@@ -170,6 +165,9 @@ bool SX126xInterface::reinitChip()
     // \todo Display actual typename of the adapter, not just `SX126x`
     LOG_INFO("SX126x init result %d", res);
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
+        return false;
+    // Any other error is a setting it refused, which the steps below would hide. Radio 1 would pass for listening.
+    if (res != RADIOLIB_ERR_NONE && radioIndex != 0)
         return false;
 
     LOG_INFO("Frequency set to %f", getFreq());
@@ -229,12 +227,12 @@ bool SX126xInterface::reinitChip()
     LOG_DEBUG_RADIO("SX126X_TXEN not defined, default RADIOLIB_NC");
 #endif
     if (res == RADIOLIB_ERR_NONE) {
-        LOG_DEBUG_RADIO("Use MCU pin %i as RXEN, pin %i as TXEN for RF switching", SX126X_RXEN, SX126X_TXEN);
-        lora.setRfSwitchPins(SX126X_RXEN, SX126X_TXEN);
-        noteRfSwitchPins(SX126X_RXEN, SX126X_TXEN);
+        LOG_DEBUG_RADIO("Use MCU pin %i as RXEN, pin %i as TXEN for RF switching", rxenPin(SX126X_RXEN), txenPin(SX126X_TXEN));
+        lora.setRfSwitchPins(rxenPin(SX126X_RXEN), txenPin(SX126X_TXEN));
+        noteRfSwitchPins(rxenPin(SX126X_RXEN), txenPin(SX126X_TXEN));
     }
 #endif
-    if (config.lora.sx126x_rx_boosted_gain) {
+    if (getResolvedPath().rxGain) {
         uint16_t result = lora.setRxBoostedGainMode(true);
         LOG_INFO("Set RX gain to boosted mode; result: %d", result);
     } else {
@@ -309,10 +307,7 @@ int16_t SX126xInterface::programModemParams()
         return err;
     }
 
-    limitPower(SX126X_MAX_POWER);
-    // Make sure we reach the minimum power supported to turn the chip on (-9dBm)
-    if (power < -9)
-        power = -9;
+    limitPower(SX126X_MAX_POWER, -9);
 
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE
     err = setOutputPowerFixedPa(power); // external PA: fixed PA config
@@ -320,14 +315,14 @@ int16_t SX126xInterface::programModemParams()
     err = lora.setOutputPower(power);
 #endif
     if (err != RADIOLIB_ERR_NONE) {
-        // Don't abort: this power is operator config (tx_power/SX126X_MAX_POWER); a value above the
-        // driver's max would crash the daemon before reloadConfig() persists. Flag it and keep prior power.
+        // Don't abort: this power is operator config (tx_power/SX126X_MAX_POWER), and a value above the driver's max would
+        // take the radio down. Flag it and keep prior power.
         LOG_ERROR("SX126X setOutputPower %d dBm rejected (%s%d); keep previous Tx power", power, radioLibErr, err);
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
     }
 
     // Apply RX gain mode - valid in STDBY (datasheet §9.6), matches resetAGC() pattern
-    err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    err = lora.setRxBoostedGainMode(getResolvedPath().rxGain != 0);
     if (err != RADIOLIB_ERR_NONE)
         LOG_WARN("SX126X setRxBoostedGainMode %s%d", radioLibErr, err);
 
@@ -442,6 +437,15 @@ void SX126xInterface::handleSoftwareLoraIrqPoll()
 }
 #endif
 
+#ifdef ARCH_PORTDUINO
+void SX126xInterface::reportToMainLoop()
+{
+    // It answers by building every radio again, so radio 1 is left to its own recovery
+    if (radioIndex == 0)
+        portduino_status.LoRa_in_error = true;
+}
+#endif
+
 int16_t SX126xInterface::trySetStandby()
 {
     // Handle any pending interrupts before we force standby, but not a TX whose backoff timer is pending: it would start
@@ -460,7 +464,7 @@ int16_t SX126xInterface::trySetStandby()
         LOG_DEBUG_RADIO("SX126x standby %s%d", radioLibErr, err);
 #ifdef ARCH_PORTDUINO
     if (err != RADIOLIB_ERR_NONE)
-        portduino_status.LoRa_in_error = true;
+        reportToMainLoop();
 #endif
     isReceiving = false; // If we were receiving, not any more
     activeReceiveStart = 0;
@@ -475,10 +479,11 @@ void SX126xInterface::setStandby()
 {
     int16_t err = trySetStandby();
 #ifdef ARCH_PORTDUINO
-    (void)err;
-#else
-    assert(err == RADIOLIB_ERR_NONE);
+    if (radioIndex == 0)
+        return; // the main loop starts it again
 #endif
+    if (err != RADIOLIB_ERR_NONE)
+        standbyFailed();
 }
 
 /**
@@ -516,6 +521,10 @@ void SX126xInterface::startReceive()
 #ifdef SLEEP_ONLY
     sleep();
 #else
+    if (holdReceiveForPeer())
+        return; // the peer is transmitting; the end of that starts RX
+    if (!readyToListen())
+        return;
 
     setTransmitEnable(false);
 
@@ -533,13 +542,15 @@ void SX126xInterface::startReceive()
 
     if (err != RADIOLIB_ERR_NONE) {
 #ifdef ARCH_PORTDUINO
-        portduino_status.LoRa_in_error = true;
-#else
-        // No assert: leave RX off rather than reboot; periodicRadioMaintenance() re-arms it, throttled
-        LOG_ERROR("SX126X RX offline %s%d", radioLibErr, err);
-        rxOffline = true;
-        return;
+        reportToMainLoop();
+        if (radioIndex != 0)
 #endif
+        {
+            // No assert: leave RX off rather than reboot; periodicRadioMaintenance() re-arms it, throttled
+            LOG_ERROR("SX126X RX offline %s%d", radioLibErr, err);
+            rxOffline = true;
+            return;
+        }
     }
 
     RadioLibInterface::startReceive();
@@ -550,7 +561,7 @@ void SX126xInterface::startReceive()
 #endif
 
     // Must be done AFTER, starting transmit, because startTransmit clears (possibly stale) interrupt pending register bits
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag();
 #endif
 }
@@ -571,7 +582,7 @@ bool SX126xInterface::resumeRunningReceive()
     lora.clearIrqFlags(RADIOLIB_SX126X_IRQ_HEADER_ERR | RADIOLIB_SX126X_IRQ_TIMEOUT);
     activeReceiveStart = 0; // as the standby this replaces would
     RadioLibInterface::startReceive();
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
 #ifdef ARCH_PORTDUINO
     // Name this look's own catch: "caught missed RX_DONE" alone cannot say which found it, as pollMissedIrqs(),
     // rearmReceive() and startReceive() all log it too, and the first fires on a timer.
@@ -631,7 +642,7 @@ void SX126xInterface::rearmReceiveFromTask()
     // The TX_DONE interrupt detached the radio's interrupt. Attach the RX one now, so a frame that ends before the radio
     // thread runs wakes this task to read it, rather than waiting in the chip for the next frame to overwrite it.
     rxArmedBeforeTxDone = true;
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
 }
 
 bool SX126xInterface::adoptReceiveArmedFromIsr()
@@ -647,7 +658,7 @@ bool SX126xInterface::adoptReceiveArmedFromIsr()
         return false;
     RadioLibInterface::startReceive();
     rxArmedContinuous = true;
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag(); // an RX_DONE that completed before the interrupt was attached
     return true;
 }
@@ -712,7 +723,7 @@ bool SX126xInterface::isChannelActive()
             return false;
     }
 #ifdef ARCH_PORTDUINO
-    portduino_status.LoRa_in_error = true;
+    reportToMainLoop();
 #endif
     // standby failed or the LoRa modem type is gone - the chip lost its runtime state
     maybeRecoverChipStateLoss();
@@ -722,7 +733,7 @@ bool SX126xInterface::isChannelActive()
 int16_t SX126xInterface::scanChannelForTx(const ChannelScanConfig_t &cfg)
 {
     if (!irqPolledOverUsb())
-        return lora.scanChannel(cfg);
+        return scanChannelBounded(cfg);
     // lora.scanChannel(cfg) less its two packet-type reads and its standby, which trySetStandby() has just done, and
     // with the CAD parameters sent only when they change: three commands instead of six before the CAD starts.
     module.setRfSwitchState(Module::MODE_RX);
@@ -754,8 +765,7 @@ int16_t SX126xInterface::scanChannelForTx(const ChannelScanConfig_t &cfg)
     if (res != RADIOLIB_ERR_NONE)
         return res;
     // As scanChannel(): wait for DIO1 to report the CAD finished, then read the verdict from the IRQ flags alone
-    while (!module.hal->digitalRead(module.getIrq()))
-        module.hal->yield();
+    (void)waitForScanIrq();
     const uint32_t irq = lora.getIrqFlags();
     if (irq & RADIOLIB_SX126X_IRQ_CAD_DETECTED)
         return RADIOLIB_LORA_DETECTED;
@@ -1077,7 +1087,7 @@ bool SX126xInterface::resetAGC()
 #endif
 
     // RX boosted gain mode
-    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    lora.setRxBoostedGainMode(getResolvedPath().rxGain != 0);
 
     // Re-apply the undocumented 0x8B5 RX sensitivity patch that was set in init().
     // The CALIBRATE_ALL (0x7F) command above clears bit 0 of register 0x8B5, which

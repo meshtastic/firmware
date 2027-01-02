@@ -78,7 +78,7 @@ class MeshModule
      * The packet is const: modules must not rewrite a packet, so a relay can forward it as received.
      * TraceRouteModule::updateRoute() is the one exception, called by the Router before dispatch.
      */
-    static void callModules(const meshtastic_MeshPacket &mp, RxSource src = RX_SRC_RADIO);
+    static void callModules(const meshtastic_MeshPacket &mp, RxSource src = RX_SRC_RADIO, const RxContext *rx = nullptr);
 
     static std::vector<MeshModule *> GetMeshModulesWithUIFrames(int startIndex);
     static bool isLoaded(const char *moduleName);
@@ -144,6 +144,17 @@ class MeshModule
     /// Where currentRequest came from. Only meaningful while currentRequest points at the packet being handled.
     static RxSource currentRequestSource;
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    static const RxContext *arrivalOf(const meshtastic_MeshPacket &) { return nullptr; }
+#else
+    /// The radio path mp arrived on, or nullptr if there is none or mp is not the packet being dispatched.
+    static const RxContext *arrivalOf(const meshtastic_MeshPacket &mp)
+    {
+        return currentRequest == &mp && rxContextIsValid(currentRequestRx) ? &currentRequestRx : nullptr;
+    }
+    static RxContext currentRequestRx;
+#endif
+
     // We keep track of the number of modules that send a periodic broadcast to schedule them spaced out over time
     static uint8_t numPeriodicModules;
 
@@ -188,7 +199,8 @@ class MeshModule
     virtual Observable<const UIFrameEvent *> *getUIFrameObservable() { return NULL; }
 
     meshtastic_MeshPacket *allocAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex,
-                                       uint8_t hopLimit = 0, const meshtastic_MeshPacket *relaySource = nullptr);
+                                       uint8_t hopLimit = 0, const meshtastic_MeshPacket *relaySource = nullptr,
+                                       const RxContext *arrival = nullptr);
 
     /// Send an error response for the specified packet.
     meshtastic_MeshPacket *allocErrorResponse(meshtastic_Routing_Error err, const meshtastic_MeshPacket *p);
@@ -242,4 +254,4 @@ class MeshModule
 /** set the destination and packet parameters of packet p intended as a reply to a particular "to" packet
  * This ensures that if the request packet was sent reliably, the reply is sent that way as well.
  */
-void setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to);
+bool setReplyTo(meshtastic_MeshPacket *p, const meshtastic_MeshPacket &to);

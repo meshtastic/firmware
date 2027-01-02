@@ -35,6 +35,12 @@ void initVariant()
     // 3V3 Power Rail
     pinMode(PIN_3V3_EN, OUTPUT);
     digitalWrite(PIN_3V3_EN, HIGH);
+
+#ifdef LORA1_CS
+    // Radio 0 is probed first, and radio 1 must not answer on the shared bus meanwhile
+    pinMode(LORA1_CS, OUTPUT);
+    digitalWrite(LORA1_CS, HIGH);
+#endif
 }
 
 void variant_shutdown()

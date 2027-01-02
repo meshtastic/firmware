@@ -24,7 +24,9 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "RadioInterface.h"
+#include "RadioPathService.h"
 #include "TestUtil.h"
+#include "UptimeClock.h"
 #include "graphics/draw/MenuHandler.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h" // crypto global: the tests swap in a stub engine to drive key derivation
@@ -2423,6 +2425,9 @@ class NodeDBTestShim // NodeDB names it a friend
 {
   public:
     static void setDirty(bool dirty) { nodeDB->nodeDatabaseDirty = dirty; }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    static void installDefaultChannels() { nodeDB->installDefaultChannels(); }
+#endif
 };
 
 class StoreForwardModuleTestShim : public StoreForwardModule // StoreForwardModule names it a friend
@@ -2464,6 +2469,221 @@ static void test_set_channel_forgets_every_channel_proof()
     sendSetChannel(makeChannel(2, meshtastic_Channel_Role_SECONDARY, "more", CUSTOM_KEY, sizeof(CUSTOM_KEY)));
     TEST_ASSERT_EQUAL_INT_MESSAGE(SEGMENT_CHANNELS, testAdmin->savedSegments(), "nothing pending, no node database write");
 }
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static void setupAdminSidebandFixture()
+{
+    radioPathService.reset();
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config = meshtastic_LocalConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    owner = meshtastic_User_init_zero;
+    channels.initDefaults();
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.version = DEVICESTATE_CUR_VER; // or the next boot discards the saved config as too old
+    config.has_lora = true;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.channel_num = 0;
+    config.lora.tx_power = 10;
+    config.lora.tx_enabled = true;
+    channels.onConfigChanged();
+    initRegion();
+    radioType = LR2021_RADIO;
+    channels.takeFreshDefaultsPending();
+    AutoSidebandPreset presets[MAX_NUM_CHANNELS];
+    const uint8_t count = radioPathService.automaticSidebandPresets(presets, MAX_NUM_CHANNELS);
+    TEST_ASSERT_TRUE(channels.syncDefaultSidebandChannels(presets, count));
+    channels.onConfigChanged();
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_TRUE(channels.channelOnPath(1, radioPathService.refFor(3)));
+    nodeDB->noteCommittedLoraSettings();
+}
+
+static void loadSavedChannelFile(meshtastic_ChannelFile &saved)
+{
+    saved = meshtastic_ChannelFile_init_zero;
+    TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                      nodeDB->loadProto(channelFileName, meshtastic_ChannelFile_size, sizeof(meshtastic_ChannelFile),
+                                        &meshtastic_ChannelFile_msg, &saved));
+}
+
+static void test_sidebandDefaultChannels_warningsIgnoreInheritedKeyAndOwnSideName()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    capturedWarnings.clear();
+
+    sendSetChannel(channels.getByIndex(1));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, (uint32_t)capturedWarnings.size(),
+                                     "unchanged side channel with default inherited key warns nothing");
+
+    meshtastic_Channel primary = channels.getByIndex(0);
+    primary.settings.psk.size = 16;
+    memset(primary.settings.psk.bytes, 0x33, 16);
+    sendSetChannel(primary);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_SECONDARY, channels.getByIndex(1).role,
+                              "private primary leaves firmware side channels in place");
+    TEST_ASSERT_EQUAL_UINT8(16, channels.getKey(1).length);
+    TEST_ASSERT_FALSE_MESSAGE(channels.isDefaultChannel(1), "private-key side channel is not default");
+    capturedWarnings.clear();
+    sendSetChannel(channels.getByIndex(1));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, (uint32_t)capturedWarnings.size(),
+                                     "side channel inheriting a real private key warns nothing");
+
+    primary = channels.getByIndex(0);
+    primary.settings.psk.size = 0;
+    memset(primary.settings.psk.bytes, 0, sizeof(primary.settings.psk.bytes));
+    sendSetChannel(primary);
+    capturedWarnings.clear();
+    sendSetChannel(channels.getByIndex(1));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, warningsContaining("blank PSK (no encryption)"),
+                                  "an inherited unencrypted primary keeps the blank PSK warning");
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedWarnings.size());
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_configChangeSyncsAndSaves()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+
+    meshtastic_Config c =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, true, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST);
+    c.payload_variant.lora.tx_power = 10;
+    c.payload_variant.lora.tx_enabled = true;
+    testAdmin->handleSetConfig(c, false);
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    meshtastic_ChannelFile saved = meshtastic_ChannelFile_init_zero;
+    loadSavedChannelFile(saved);
+    TEST_ASSERT_EQUAL_STRING("ShortFast", saved.channels[2].settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", saved.channels[3].settings.name);
+
+    sendSetChannel(makeChannel(3, meshtastic_Channel_Role_DISABLED, "", nullptr, 0));
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(3).role, "user deleted side channel");
+    meshtastic_Config powerOnly =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_US, true, meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST);
+    powerOnly.payload_variant.lora.tx_power = 15;
+    powerOnly.payload_variant.lora.tx_enabled = true;
+    testAdmin->handleSetConfig(powerOnly, false);
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Channel_Role_DISABLED, channels.getByIndex(3).role,
+                              "unrelated edit does not recreate a deleted side channel");
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_reloadConfigPresetChangeSavesChannelsAndNodeDB()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    owner.public_key.size = 32; // let the node database save below reach disk
+    memset(owner.public_key.bytes, 0x11, 32);
+
+    // A direct config edit as the device menus do, then the ordinary settings commit with no AdminModule.
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    FSCom.remove(channelFileName);
+    FSCom.remove(nodeDatabaseFileName);
+    service->reloadConfig(SEGMENT_CONFIG);
+
+    TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(channelFileName), "channel file saved with the commit");
+    TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(nodeDatabaseFileName), "node database saved with the commit");
+    TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(configFileName), "config saved");
+    meshtastic_ChannelFile saved = meshtastic_ChannelFile_init_zero;
+    loadSavedChannelFile(saved);
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", saved.channels[1].settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortFast", saved.channels[2].settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", saved.channels[3].settings.name);
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_defaultInstallSavedThenBooted(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    radioType = LR2021_RADIO;
+    // Factory reset clears the region on this build; exercise the same default channel install with a configured region.
+    NodeDBTestShim::installDefaultChannels();
+    nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_DEVICESTATE | SEGMENT_CHANNELS | SEGMENT_NODEDATABASE);
+    radioType = NO_RADIO; // the next boot loads the saved files before radio detection
+    NodeDB *booted = new NodeDB();
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Config_LoRaConfig_RegionCode_US, config.lora.region, "boot kept the saved config");
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    TEST_ASSERT_EQUAL_UINT8(0, channels.getByIndex(1).settings.psk.size);
+    delete booted;
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_coldInstallThenDetectionCreatesFreshSides(void)
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    radioType = NO_RADIO;
+    NodeDBTestShim::installDefaultChannels();
+    TEST_ASSERT_EQUAL_UINT8(0, channels.getNumChannels());
+    TEST_ASSERT_TRUE(nodeDB->resetRadioConfig());
+    TEST_ASSERT_EQUAL_UINT8(MAX_NUM_CHANNELS, channels.getNumChannels());
+    radioType = LR2021_RADIO;
+    TEST_ASSERT_TRUE(applyFreshSidebandChannelsAfterDetection());
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_restoreBackupAddsSides()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    meshtastic_ChannelFile single = meshtastic_ChannelFile_init_zero;
+    single.version = DEVICESTATE_CUR_VER;
+    single.channels_count = MAX_NUM_CHANNELS;
+    for (uint8_t i = 0; i < MAX_NUM_CHANNELS; i++) {
+        single.channels[i] = meshtastic_Channel_init_zero;
+        single.channels[i].index = i;
+        single.channels[i].has_settings = true;
+        single.channels[i].role = meshtastic_Channel_Role_DISABLED;
+    }
+    single.channels[0] = channels.getByIndex(0);
+    channelFile = single;
+    TEST_ASSERT_TRUE(nodeDB->backupPreferences(meshtastic_AdminMessage_BackupLocation_FLASH));
+
+    radioType = LR2021_RADIO;
+    TEST_ASSERT_TRUE(nodeDB->restorePreferences(meshtastic_AdminMessage_BackupLocation_FLASH, SEGMENT_CONFIG | SEGMENT_CHANNELS));
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    meshtastic_ChannelFile saved = meshtastic_ChannelFile_init_zero;
+    loadSavedChannelFile(saved);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", saved.channels[2].settings.name);
+    FSCom.remove(backupFileName);
+    radioType = savedType;
+}
+
+static void test_sidebandDefaultChannels_corruptChannelFileInstallsSidesWhenRadioKnown()
+{
+    const LoRaRadioType savedType = radioType;
+    setupAdminSidebandFixture();
+    radioType = LR2021_RADIO;
+    nodeDB->saveToDisk(SEGMENT_CONFIG);
+    File corrupt = FSCom.open(channelFileName, FILE_O_WRITE);
+    TEST_ASSERT_TRUE(corrupt);
+    const uint8_t garbage[] = {0xff, 0xff, 0xff};
+    corrupt.write(garbage, sizeof(garbage));
+    corrupt.close();
+
+    NodeDB *booted = new NodeDB();
+    TEST_ASSERT_EQUAL_STRING("MediumSlow", channels.getByIndex(1).settings.name);
+    TEST_ASSERT_EQUAL_STRING("MediumFast", channels.getByIndex(2).settings.name);
+    TEST_ASSERT_EQUAL_STRING("ShortSlow", channels.getByIndex(3).settings.name);
+    delete booted;
+    radioType = savedType;
+}
+#endif
 
 static void test_warn_singleChannel_variantName_oneSpecificMessage()
 {
@@ -2734,97 +2954,93 @@ class ConfigChangedCounter : public Observer<void *>
     }
 };
 
+// Fixture-owned so a failed assertion cannot leave a stack observer registered in configChanged.
+static ConfigChangedCounter configCounter;
+
+static void resetConfigCounter()
+{
+    configCounter.count = 0;
+    configCounter.observe(&service->configChanged);
+}
+
 static const NodeNum TEST_NODE_NUM = 0x12345678;
 
 static void test_setFavoriteNode_skipsRadioReload_butPersists()
 {
-    nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
-    ConfigChangedCounter counter;
-    counter.observe(&service->configChanged);
+    auto *n = nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_FAVORITE_MASK, false);
+    resetConfigCounter();
 
     meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
     m.which_payload_variant = meshtastic_AdminMessage_set_favorite_node_tag;
     m.set_favorite_node = TEST_NODE_NUM;
     sendAdmin(m);
 
-    TEST_ASSERT_EQUAL_INT(0, counter.count);
+    TEST_ASSERT_EQUAL_INT(0, configCounter.count);
     TEST_ASSERT_TRUE(nodeInfoLiteIsFavorite(nodeDB->getMeshNode(TEST_NODE_NUM)));
 }
 
 static void test_setIgnoredNode_skipsRadioReload_butPersists()
 {
-    nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
-    ConfigChangedCounter counter;
-    counter.observe(&service->configChanged);
+    auto *n = nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_IGNORED_MASK, false);
+    resetConfigCounter();
 
     meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
     m.which_payload_variant = meshtastic_AdminMessage_set_ignored_node_tag;
     m.set_ignored_node = TEST_NODE_NUM;
     sendAdmin(m);
 
-    TEST_ASSERT_EQUAL_INT(0, counter.count);
+    TEST_ASSERT_EQUAL_INT(0, configCounter.count);
     TEST_ASSERT_TRUE(nodeInfoLiteIsIgnored(nodeDB->getMeshNode(TEST_NODE_NUM)));
 }
 
 static void test_toggleMutedNode_skipsRadioReload_butPersists()
 {
-    nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
-    ConfigChangedCounter counter;
-    counter.observe(&service->configChanged);
+    auto *n = nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_MUTED_MASK, false);
+    resetConfigCounter();
 
     meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
     m.which_payload_variant = meshtastic_AdminMessage_toggle_muted_node_tag;
     m.toggle_muted_node = TEST_NODE_NUM;
     sendAdmin(m);
 
-    TEST_ASSERT_EQUAL_INT(0, counter.count);
+    TEST_ASSERT_EQUAL_INT(0, configCounter.count);
     TEST_ASSERT_TRUE(nodeInfoLiteIsMuted(nodeDB->getMeshNode(TEST_NODE_NUM)));
 }
-
-// -----------------------------------------------------------------------
-// Node menu mute toggle (graphics::menuHandler::toggleNodeMuted)
-// -----------------------------------------------------------------------
-//
-// Reachable only since the mute branch was lifted out of its banner-callback lambda; the lambda
-// runs via screen->showOverlayBanner(), so nothing in MenuHandler.cpp was testable before.
 
 #if HAS_SCREEN
 static void test_toggleNodeMuted_flipsBitAndSkipsRadioReload()
 {
-    nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
-    ConfigChangedCounter counter;
-    counter.observe(&service->configChanged);
+    auto *n = nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_MUTED_MASK, false);
+    resetConfigCounter();
 
     graphics::menuHandler::toggleNodeMuted(TEST_NODE_NUM);
     TEST_ASSERT_TRUE(nodeInfoLiteIsMuted(nodeDB->getMeshNode(TEST_NODE_NUM)));
-    TEST_ASSERT_EQUAL_INT(0, counter.count);
+    TEST_ASSERT_EQUAL_INT(0, configCounter.count);
 
     graphics::menuHandler::toggleNodeMuted(TEST_NODE_NUM);
     TEST_ASSERT_FALSE(nodeInfoLiteIsMuted(nodeDB->getMeshNode(TEST_NODE_NUM)));
-    TEST_ASSERT_EQUAL_INT(0, counter.count);
+    TEST_ASSERT_EQUAL_INT(0, configCounter.count);
 }
 
 static void test_toggleNodeMuted_unknownNodeDoesNothing()
 {
-    ConfigChangedCounter counter;
-    counter.observe(&service->configChanged);
+    resetConfigCounter();
 
     graphics::menuHandler::toggleNodeMuted(0xDEADBEEF); // never added to the DB
 
-    TEST_ASSERT_EQUAL_INT(0, counter.count);
+    TEST_ASSERT_EQUAL_INT(0, configCounter.count);
     TEST_ASSERT_NULL(nodeDB->getMeshNode(0xDEADBEEF));
 }
 
-// CHARACTERIZATION OF A KNOWN DEFECT, not an endorsement. Flipping one NodeInfoLite bit currently
-// calls bare nodeDB->saveToDisk(), which rewrites all five segments. saveToDisk() is not virtual,
-// so the mask is observed through its effect: every prefs file reappears after being removed.
-//
-// A pending fix narrows this to SEGMENT_NODEDATABASE. When it lands, only nodes.proto should come
-// back and this assertion is EXPECTED to change - that diff is the point, so the improvement is
-// visible instead of silent.
 static void test_toggleNodeMuted_currentlyRewritesEverySegment()
 {
-    nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
+    auto *n = nodeDB->getOrCreateMeshNode(TEST_NODE_NUM);
+    nodeInfoLiteSetBit(n, NODEINFO_BITFIELD_IS_MUTED_MASK, false);
+    resetConfigCounter();
 
     const char *segmentFiles[] = {configFileName, moduleConfigFileName, deviceStateFileName, channelFileName,
                                   nodeDatabaseFileName};
@@ -2833,6 +3049,7 @@ static void test_toggleNodeMuted_currentlyRewritesEverySegment()
 
     graphics::menuHandler::toggleNodeMuted(TEST_NODE_NUM);
 
+    TEST_ASSERT_EQUAL_INT(0, configCounter.count);
     for (const char *f : segmentFiles)
         TEST_ASSERT_TRUE_MESSAGE(FSCom.exists(f), f);
 }
@@ -2923,6 +3140,433 @@ static void test_presetForRegionSelection_ignoresNodesOnRawModemSettings()
 }
 #endif // HAS_SCREEN
 
+class CountingRadio : public RadioInterface
+{
+  public:
+    int reconfigures = 0;
+    ErrorCode send(meshtastic_MeshPacket *p) override
+    {
+        packetPool.release(p);
+        return ERRNO_OK;
+    }
+    uint32_t getPacketTime(uint32_t, bool) override { return 100; }
+    bool reconfigure() override
+    {
+        reconfigures++;
+        return true;
+    }
+    void dropPathWork() override { drops++; }
+    bool canSleep(bool) override { return !txBusy; }
+    bool isDisabled() const { return disabled; }
+
+    int drops = 0;       // times the queued traffic was thrown away
+    bool txBusy = false; // a packet is still queued or on the air
+};
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+// Keeps dispatch replies instead of encoding/transmitting them, and releases the reply's path pin.
+class DispatchReplyRouter : public Router
+{
+  public:
+    ErrorCode send(meshtastic_MeshPacket *p) override
+    {
+        sent.push_back(*p);
+        packetPool.release(p);
+        return ERRNO_OK;
+    }
+    std::vector<meshtastic_MeshPacket> sent;
+};
+
+static constexpr NodeNum DISPATCH_REMOTE = 0x0B0B0B0B;
+
+static void configureDispatchFixture(CountingRadio *&radioOut, DispatchReplyRouter *&routerOut)
+{
+    myNodeInfo.my_node_num = 0x0A0A0A0A;
+    owner = meshtastic_User_init_zero;
+    config = meshtastic_LocalConfig_init_zero;
+    config.has_lora = true;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.tx_enabled = true;
+    config.security.admin_channel_enabled = true;
+    devicestate.owner.is_licensed = false;
+    moduleConfig = meshtastic_LocalModuleConfig_init_zero;
+    moduleConfig.has_mesh_beacon = true;
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    auto &bt = moduleConfig.mesh_beacon.broadcast_targets[0];
+    bt.has_preset = true;
+    bt.preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    channels.initDefaults();
+    config.lora.channel_num = 1;
+    config.lora.tx_power = 10;
+    strncpy(channels.getByIndex(0).settings.name, Channels::adminChannel, sizeof(channels.getByIndex(0).settings.name) - 1);
+    channels.onConfigChanged();
+    initRegion();
+    radioPathService.reset();
+    TEST_ASSERT_TRUE(radioPathService.rebuildFromSettings());
+    const PathRef beacon = radioPathService.beaconPathForTarget(0);
+    TEST_ASSERT_TRUE(beacon.valid());
+    radioPathService.noteReceivePlacedPaths(&beacon, 1);
+    TEST_ASSERT_FALSE(radioPathService.singlePath());
+
+    CountingRadio *radio = new CountingRadio();
+    DispatchReplyRouter *dispatchRouter = new DispatchReplyRouter();
+    dispatchRouter->addInterface(std::unique_ptr<RadioInterface>(radio));
+    hamMockRouter = dispatchRouter;
+    router = hamMockRouter;
+    radioOut = radio;
+    routerOut = dispatchRouter;
+}
+
+static void enqueueRemoteAdminWithReply(const meshtastic_AdminMessage &message, bool viaMqtt, PacketId id)
+{
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(p);
+    p->from = DISPATCH_REMOTE;
+    p->to = myNodeInfo.my_node_num;
+    p->id = id;
+    p->channel = 0;
+    p->hop_start = 3;
+    p->hop_limit = 3;
+    p->want_ack = false;
+    p->which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    p->decoded.portnum = meshtastic_PortNum_ADMIN_APP;
+    p->decoded.want_response = true;
+    p->decoded.payload.size =
+        pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), &meshtastic_AdminMessage_msg, &message);
+    TEST_ASSERT_GREATER_THAN(0, p->decoded.payload.size);
+    if (viaMqtt) {
+        p->via_mqtt = true;
+        p->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
+        TEST_ASSERT_TRUE(radioPathService.bindPacket(p, radioPathService.refFor(0), 0));
+    } else {
+        p->via_mqtt = false;
+        p->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+        RxContext rx;
+        rx.path = radioPathService.refFor(0);
+        rx.radio = 0;
+        rx.detector = 0;
+        rx.airtimeMs = 50;
+        rx.flags = RX_CONTEXT_VALID | RX_CONTEXT_PHYSICAL;
+        TEST_ASSERT_TRUE(radioPathService.bindRxContext(p, rx));
+    }
+    router->enqueueReceivedMessage(p);
+    router->runOnce();
+    while (auto *qs = service->getQueueStatusForPhone())
+        service->releaseQueueStatusToPool(qs);
+    while (auto *copy = service->getForPhone())
+        service->releaseToPool(copy);
+}
+
+static meshtastic_AdminMessage signedAdminMessage()
+{
+    meshtastic_AdminMessage message = meshtastic_AdminMessage_init_zero;
+    meshtastic_AdminMessage session = meshtastic_AdminMessage_init_zero;
+    testAdmin->setPassKey(&session);
+    message.session_passkey = session.session_passkey;
+    return message;
+}
+
+static void assertDeferredCommitFinished(CountingRadio *radio, DispatchReplyRouter *dispatchRouter, int expectedReconfigures)
+{
+    TEST_ASSERT_FALSE_MESSAGE(radioPathService.isPinned(), "all old-generation packet pins must have released");
+    TEST_ASSERT_EQUAL_MESSAGE(1, dispatchRouter->sent.size(), "the pending reply must be sent");
+    TEST_ASSERT_EQUAL(DISPATCH_REMOTE, dispatchRouter->sent[0].to);
+    TEST_ASSERT_FALSE_MESSAGE(radio->isDisabled(), "the deferred commit must not disable the radio");
+    TEST_ASSERT_EQUAL_INT(expectedReconfigures, radio->reconfigures);
+}
+
+// Remote Admin over RF edits LoRa while the inbound packet and encrypted clone still pin the old generation.
+static void test_adminDispatch_deferred_rfConfigEditWithPendingReply()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+
+    meshtastic_AdminMessage message = signedAdminMessage();
+    message.which_payload_variant = meshtastic_AdminMessage_set_config_tag;
+    message.set_config.which_payload_variant = meshtastic_Config_lora_tag;
+    message.set_config.payload_variant.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    message.set_config.payload_variant.lora.use_preset = true;
+    message.set_config.payload_variant.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    message.set_config.payload_variant.lora.channel_num = 1;
+    message.set_config.payload_variant.lora.tx_power = 10;
+    message.set_config.payload_variant.lora.tx_enabled = true;
+    enqueueRemoteAdminWithReply(message, false, 0x90020001);
+
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset);
+    TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
+    RadioPath resolved;
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.leadPath(), resolved));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, resolved.preset);
+    assertDeferredCommitFinished(radio, dispatchRouter, 1);
+}
+
+// MQTT module-config edit from a remote Admin save with a pending reply.
+static void test_adminDispatch_deferred_mqttConfigEditWithPendingReply()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+
+    meshtastic_AdminMessage message = signedAdminMessage();
+    message.which_payload_variant = meshtastic_AdminMessage_set_module_config_tag;
+    message.set_module_config.which_payload_variant = meshtastic_ModuleConfig_mqtt_tag;
+    message.set_module_config.payload_variant.mqtt = meshtastic_ModuleConfig_MQTTConfig_init_zero;
+    message.set_module_config.payload_variant.mqtt.enabled = false;
+    message.set_module_config.payload_variant.mqtt.proxy_to_client_enabled = true;
+    enqueueRemoteAdminWithReply(message, false, 0x90020002);
+
+    TEST_ASSERT_TRUE(moduleConfig.has_mqtt);
+    TEST_ASSERT_TRUE(moduleConfig.mqtt.proxy_to_client_enabled);
+    TEST_ASSERT_EQUAL_UINT32(oldGeneration, radioPathService.generation());
+    assertDeferredCommitFinished(radio, dispatchRouter, 0);
+}
+
+// MQTT downlink bound to a path pins the old generation through the clone until the packet is released.
+static void test_adminDispatch_deferred_mqttBoundEditWithPendingReply()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+
+    meshtastic_AdminMessage message = signedAdminMessage();
+    message.which_payload_variant = meshtastic_AdminMessage_set_config_tag;
+    message.set_config.which_payload_variant = meshtastic_Config_lora_tag;
+    message.set_config.payload_variant.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    message.set_config.payload_variant.lora.use_preset = true;
+    message.set_config.payload_variant.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW;
+    message.set_config.payload_variant.lora.channel_num = 1;
+    message.set_config.payload_variant.lora.tx_power = 10;
+    message.set_config.payload_variant.lora.tx_enabled = true;
+    enqueueRemoteAdminWithReply(message, true, 0x90020003);
+
+    TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
+    RadioPath resolved;
+    TEST_ASSERT_TRUE(radioPathService.resolve(radioPathService.leadPath(), resolved));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_SLOW, resolved.preset);
+    assertDeferredCommitFinished(radio, dispatchRouter, 1);
+}
+
+// Beacon-only module-config edit rebuilds the path table while the dispatch still holds generation pins.
+static void test_adminDispatch_deferred_beaconEditWithPendingReply()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+
+    meshtastic_AdminMessage message = signedAdminMessage();
+    message.which_payload_variant = meshtastic_AdminMessage_set_module_config_tag;
+    message.set_module_config.which_payload_variant = meshtastic_ModuleConfig_mesh_beacon_tag;
+    message.set_module_config.payload_variant.mesh_beacon = moduleConfig.mesh_beacon;
+    message.set_module_config.payload_variant.mesh_beacon.broadcast_targets[0].preset =
+        meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    enqueueRemoteAdminWithReply(message, false, 0x90020004);
+
+    TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
+    const PathRef beacon = radioPathService.beaconPathForTarget(0);
+    TEST_ASSERT_TRUE(beacon.valid());
+    RadioPath resolved;
+    TEST_ASSERT_TRUE(radioPathService.resolve(beacon, resolved));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, resolved.preset);
+    assertDeferredCommitFinished(radio, dispatchRouter, 1);
+}
+
+static meshtastic_AdminMessage loraPresetAdminMessage(meshtastic_Config_LoRaConfig_ModemPreset preset)
+{
+    meshtastic_AdminMessage message = signedAdminMessage();
+    message.which_payload_variant = meshtastic_AdminMessage_set_config_tag;
+    message.set_config.which_payload_variant = meshtastic_Config_lora_tag;
+    message.set_config.payload_variant.lora = config.lora;
+    message.set_config.payload_variant.lora.modem_preset = preset;
+    return message;
+}
+
+// New paths empty the TX queue, so the commit waits for the reply in it to go out.
+static void test_adminDispatch_pathChangeWaitsForQueuedReply()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+    radio->txBusy = true;
+
+    enqueueRemoteAdminWithReply(loraPresetAdminMessage(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW), false, 0x90020005);
+    service->loop();
+    TEST_ASSERT_EQUAL_MESSAGE(1, dispatchRouter->sent.size(), "the reply must have been queued");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(oldGeneration, radioPathService.generation(), "the old paths must stay until it is sent");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, radio->drops, "the queued reply must not be thrown away");
+
+    radio->txBusy = false;
+    service->loop();
+    TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
+    assertDeferredCommitFinished(radio, dispatchRouter, 1);
+}
+
+// A queue that never empties, or a radio that is stuck, must not hold the change back for good.
+static void test_adminDispatch_pathChangeWaitIsBounded()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+    radio->txBusy = true;
+
+    Time::setTestMillis(100000);
+    enqueueRemoteAdminWithReply(loraPresetAdminMessage(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW), false, 0x90020006);
+    Time::setTestMillis(102000);
+    service->loop();
+    const uint32_t whileWaiting = radioPathService.generation();
+    Time::setTestMillis(104000);
+    service->loop();
+    Time::useRealClock();
+
+    TEST_ASSERT_EQUAL_UINT32(oldGeneration, whileWaiting);
+    TEST_ASSERT_GREATER_THAN_UINT32(oldGeneration, radioPathService.generation());
+}
+
+// Another task holding a packet on the old paths for a moment must delay the change, not take the radio offline.
+static void test_reloadConfig_pathsHeldElsewhere_retriesInsteadOfDisabling()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    const uint32_t oldGeneration = radioPathService.generation();
+    meshtastic_MeshPacket *held = packetPool.allocZeroed();
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(held, radioPathService.refFor(0), 0));
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    service->reloadConfig(SEGMENT_CONFIG);
+    const uint32_t whileHeld = radioPathService.generation();
+    const bool disabledWhileHeld = radio->isDisabled();
+    packetPool.release(held);
+    service->loop();
+
+    TEST_ASSERT_EQUAL_UINT32(oldGeneration, whileHeld);
+    TEST_ASSERT_FALSE_MESSAGE(disabledWhileHeld, "a packet held for a moment must not take the radio offline");
+    TEST_ASSERT_GREATER_THAN_UINT32_MESSAGE(oldGeneration, radioPathService.generation(), "loop() must finish the change");
+    TEST_ASSERT_FALSE(radio->isDisabled());
+}
+
+// Saving a setting that is not about the radio must leave queued packets and the paths they are bound to alone.
+static void test_applyCommittedRadioConfig_unrelatedSaveKeepsQueuedTraffic()
+{
+    CountingRadio *radio = nullptr;
+    DispatchReplyRouter *dispatchRouter = nullptr;
+    configureDispatchFixture(radio, dispatchRouter);
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig()); // settle whatever the fixture left to canonicalise
+    radio->drops = 0;
+    const uint32_t oldGeneration = radioPathService.generation();
+    meshtastic_MeshPacket *queued = packetPool.allocZeroed();
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(queued, radioPathService.refFor(0), 0));
+
+    config.position.fixed_position = !config.position.fixed_position;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    const int dropsAfterUnrelated = radio->drops;
+    const uint32_t generationAfterUnrelated = radioPathService.generation();
+    const bool stillValid = radioPathService.validatePacketContext(queued);
+    packetPool.release(queued);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, dropsAfterUnrelated, "an unrelated save must not drop queued packets");
+    TEST_ASSERT_EQUAL_UINT32(oldGeneration, generationAfterUnrelated);
+    TEST_ASSERT_TRUE_MESSAGE(stillValid, "a queued packet must keep its path");
+
+    // What we know of a peer survives that too, until a channel number stands for another channel.
+    const NodeNum peer = 0x0C0C0C0C;
+    NodeRfEvidence evidence;
+    nodeDB->noteRfEvidence(peer, radioPathService.refFor(0), 0, true);
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    TEST_ASSERT_TRUE_MESSAGE(nodeDB->getRfEvidence(peer, evidence), "an unrelated save must keep what we know of a peer");
+    channels.getByIndex(0).settings.psk.size = 1;
+    channels.getByIndex(0).settings.psk.bytes[0] = 7;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    TEST_ASSERT_EQUAL_INT(0, radio->drops);
+    TEST_ASSERT_FALSE_MESSAGE(nodeDB->getRfEvidence(peer, evidence), "a changed channel must not be assumed for it");
+
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(1, radio->drops, "a preset change does replace the paths");
+}
+#endif
+
+/** The commit transaction canonicalises settings and reprograms the attached radio exactly once. */
+static void test_reloadConfig_commitsCanonicalSettingsAndReconfiguresOnce()
+{
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 500; // invalid for EU_868
+    config.lora.spread_factor = 11;
+    config.lora.coding_rate = 5;
+    config.lora.tx_power = 30; // above EU_868's 27 dBm limit
+    config.lora.channel_num = 5000;
+    config.has_lora = true;
+    devicestate.owner.is_licensed = false;
+    initRegion();
+
+    CountingRadio *radio = new CountingRadio();
+    hamMockRouter = new HamModeMockRouter();
+    hamMockRouter->addInterface(std::unique_ptr<RadioInterface>(radio));
+    router = hamMockRouter;
+
+    service->reloadConfig(SEGMENT_CONFIG);
+
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(250, config.lora.bandwidth, "commit must persist the canonical bandwidth");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, config.lora.channel_num, "commit must drop the out-of-range pin");
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    // With the feature off the real driver writes it back as it applies the settings, which CountingRadio doesn't do
+    TEST_ASSERT_EQUAL_INT8_MESSAGE(27, config.lora.tx_power, "commit must persist the canonical power clamp");
+#endif
+    TEST_ASSERT_EQUAL_INT(1, radio->reconfigures);
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_RegionCode_EU_868, config.lora.region);
+}
+
+// A CR-only edit under use_preset leaves the slot snapshot fingerprint unchanged (it ignores the
+// stored coding_rate there), but the commit transaction must still reprogram the attached radio.
+static void test_applyCommittedRadioConfig_codingRateOnlyEditStillReconfigures()
+{
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.coding_rate = 5;
+    config.lora.channel_num = 1;
+    config.lora.tx_power = 10;
+    config.has_lora = true;
+    devicestate.owner.is_licensed = false;
+    initRegion();
+
+    CountingRadio *radio = new CountingRadio();
+    hamMockRouter = new HamModeMockRouter();
+    hamMockRouter->addInterface(std::unique_ptr<RadioInterface>(radio));
+    router = hamMockRouter;
+
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    TEST_ASSERT_EQUAL_INT(1, radio->reconfigures);
+    const uint16_t committedBefore = nodeDB->committedLoraSlot();
+
+    // The only edit: CR higher than LONG_FAST's preset CR5.
+    config.lora.coding_rate = 8;
+    const uint16_t snapshotAfterEdit =
+        loraSlotSnapshotFrom(config.lora, channels.getName(channels.getPrimaryIndex())).fingerprint();
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(committedBefore, snapshotAfterEdit, "preset-mode slot snapshot ignores stored coding_rate");
+    TEST_ASSERT_TRUE(nodeDB->applyCommittedRadioConfig());
+    TEST_ASSERT_EQUAL_INT_MESSAGE(2, radio->reconfigures, "a CR-only edit still reprograms the radio without a reboot");
+    TEST_ASSERT_EQUAL_UINT8(8, config.lora.coding_rate);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(committedBefore, nodeDB->committedLoraSlot(),
+                                     "the CR-only edit must not move the committed slot");
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    const PathRef lead = radioPathService.leadPath();
+    RadioPath resolved;
+    TEST_ASSERT_TRUE(radioPathService.resolve(lead, resolved));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(8, resolved.codingRate, "the rebuilt lead path must carry the stored CR8");
+#endif
+}
+
 // -----------------------------------------------------------------------
 // Test runner
 // -----------------------------------------------------------------------
@@ -2947,6 +3591,8 @@ void tearDown(void)
         installedPowerMon = false;
     }
 #endif
+    configCounter.unobserve(&service->configChanged);
+    configCounter.count = 0;
     restoreAdminRadioGlobals();
     // AdminModule passes remote admin to the client queue; free what no client drained
     while (meshtastic_MeshPacket *queued = mockMeshService->getForPhone())
@@ -3091,6 +3737,15 @@ void setup()
 
     // Channel-configuration warning + coalescing
     RUN_TEST(test_set_channel_forgets_every_channel_proof);
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    RUN_TEST(test_sidebandDefaultChannels_warningsIgnoreInheritedKeyAndOwnSideName);
+    RUN_TEST(test_sidebandDefaultChannels_configChangeSyncsAndSaves);
+    RUN_TEST(test_sidebandDefaultChannels_reloadConfigPresetChangeSavesChannelsAndNodeDB);
+    RUN_TEST(test_sidebandDefaultChannels_defaultInstallSavedThenBooted);
+    RUN_TEST(test_sidebandDefaultChannels_coldInstallThenDetectionCreatesFreshSides);
+    RUN_TEST(test_sidebandDefaultChannels_restoreBackupAddsSides);
+    RUN_TEST(test_sidebandDefaultChannels_corruptChannelFileInstallsSidesWhenRadioKnown);
+#endif
     RUN_TEST(test_warn_singleChannel_variantName_oneSpecificMessage);
     RUN_TEST(test_warn_singleChannel_nameAndPsk_collapsedToCatchAll);
     RUN_TEST(test_warn_cleanChannel_noMessage);
@@ -3115,6 +3770,18 @@ void setup()
 
     // Node-DB metadata saves must not reconfigure the radio
     RUN_TEST(test_setFavoriteNode_skipsRadioReload_butPersists);
+    RUN_TEST(test_reloadConfig_commitsCanonicalSettingsAndReconfiguresOnce);
+    RUN_TEST(test_applyCommittedRadioConfig_codingRateOnlyEditStillReconfigures);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_adminDispatch_deferred_rfConfigEditWithPendingReply);
+    RUN_TEST(test_adminDispatch_deferred_mqttConfigEditWithPendingReply);
+    RUN_TEST(test_adminDispatch_deferred_mqttBoundEditWithPendingReply);
+    RUN_TEST(test_adminDispatch_deferred_beaconEditWithPendingReply);
+    RUN_TEST(test_adminDispatch_pathChangeWaitsForQueuedReply);
+    RUN_TEST(test_adminDispatch_pathChangeWaitIsBounded);
+    RUN_TEST(test_applyCommittedRadioConfig_unrelatedSaveKeepsQueuedTraffic);
+    RUN_TEST(test_reloadConfig_pathsHeldElsewhere_retriesInsteadOfDisabling);
+#endif
     RUN_TEST(test_setIgnoredNode_skipsRadioReload_butPersists);
     RUN_TEST(test_toggleMutedNode_skipsRadioReload_butPersists);
 

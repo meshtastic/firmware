@@ -5,6 +5,8 @@
 
 #include "RecordingHal.h"
 #include "TestUtil.h"
+#include "mesh/LR2021Patched.h"
+#include "mesh/LR2021PramImage.h"
 #include <modules/LR2021/LR2021_registers.h>
 
 // begin() sets a frequency before anything else; without one the DC-DC workaround's closing
@@ -493,6 +495,77 @@ static void test_lr2021_cad_refused_start_returns_spi_cmd_invalid()
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_SPI_CMD_INVALID, radio.startChannelScan(lr2021CadConfig()));
 }
 
+// LR2021Patched replies for GET_VERSION and the PRAM state read at 0x800FF8 (magic, then type/version).
+static void lr2021PatchedScriptPatchState(RecordingHal &hal, uint32_t magic, uint32_t versionWord)
+{
+    hal.reply(op16(RADIOLIB_LR2021_CMD_GET_VERSION), 0x04, {0x04, 0x01, 0x18}, true);
+    const std::vector<uint8_t> pramRead = {static_cast<uint8_t>(RADIOLIB_LR2021_CMD_READ_REG_MEM_32 >> 8),
+                                           static_cast<uint8_t>(RADIOLIB_LR2021_CMD_READ_REG_MEM_32 & 0xFF),
+                                           static_cast<uint8_t>(RADIOLIB_LR2021_PRAM_ADDR_LOADED >> 16),
+                                           static_cast<uint8_t>(RADIOLIB_LR2021_PRAM_ADDR_LOADED >> 8),
+                                           static_cast<uint8_t>(RADIOLIB_LR2021_PRAM_ADDR_LOADED),
+                                           0x02};
+    hal.reply(pramRead, 0x04,
+              {0x04, static_cast<uint8_t>(magic >> 24), static_cast<uint8_t>(magic >> 16), static_cast<uint8_t>(magic >> 8),
+               static_cast<uint8_t>(magic), static_cast<uint8_t>(versionWord >> 24), static_cast<uint8_t>(versionWord >> 16),
+               static_cast<uint8_t>(versionWord >> 8), static_cast<uint8_t>(versionWord)},
+              true);
+}
+
+// A chip already running the wanted patch must not be written over again: repeated standby/load must
+// skip the PRAM writes and ACTIVATE instead of stalling PRAM with -705.
+static void test_lr2021_patched_loadPatch_skips_wanted_patch_already_running()
+{
+    RecordingHal &hal = freshHal();
+    lr2021PatchedScriptPatchState(hal, RADIOLIB_LR2021_PRAM_LOADED_MAGIC, LR2021_PRAM_IMAGE[1]);
+    Module mod(&hal, 1, RADIOLIB_NC, RADIOLIB_NC, 2);
+    LR2021Patched radio(&mod);
+
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(RADIOLIB_ERR_NONE, radio.loadPatch(),
+                                    "a running wanted PRAM patch must not be written over again");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_WRITE_REG_MEM_32)),
+                                     "a running wanted PRAM patch must not be written again");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_ACTIVATE_PRAM)),
+                                     "a running wanted PRAM patch must not be activated again");
+}
+
+// A different running patch must be left alone; writing over active PRAM stalls the chip and breaks RX.
+static void test_lr2021_patched_loadPatch_refuses_another_running_patch()
+{
+    RecordingHal &hal = freshHal();
+    const uint32_t otherVersionWord = LR2021_PRAM_IMAGE[1] ^ (1u << 8); // same magic, different patch version
+    lr2021PatchedScriptPatchState(hal, RADIOLIB_LR2021_PRAM_LOADED_MAGIC, otherVersionWord);
+    Module mod(&hal, 1, RADIOLIB_NC, RADIOLIB_NC, 2);
+    LR2021Patched radio(&mod);
+
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(RADIOLIB_ERR_UNKNOWN, radio.loadPatch(),
+                                    "a different running PRAM patch must not be replaced");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_WRITE_REG_MEM_32)),
+                                     "a different running PRAM patch must not be written over");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count(op16(RADIOLIB_LR2021_CMD_ACTIVATE_PRAM)),
+                                     "a different running PRAM patch must not be activated again");
+}
+
+// If begin() ever succeeds with the load still pending, its fallback calls loadPatch() directly. That
+// direct load must consume the armed request, or a later standby() loads over the running patch.
+static void test_lr2021_patched_loadPatch_consumes_armed_request()
+{
+    RecordingHal &hal = freshHal();
+    lr2021PatchedScriptPatchState(hal, 0, 0);
+    Module mod(&hal, 1, RADIOLIB_NC, RADIOLIB_NC, 2);
+    LR2021Patched radio(&mod);
+
+    radio.armPatchLoad();
+    TEST_ASSERT_TRUE(radio.patchLoadPending());
+    (void)radio.loadPatch(); // the direct fallback load
+    TEST_ASSERT_FALSE_MESSAGE(radio.patchLoadPending(), "loadPatch() must consume the armed request");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, hal.count(op16(RADIOLIB_LR2021_CMD_ACTIVATE_PRAM)),
+                                     "the direct load must activate PRAM once");
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.standby());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, hal.count(op16(RADIOLIB_LR2021_CMD_ACTIVATE_PRAM)),
+                                     "a later standby() must not load PRAM a second time");
+}
+
 // Grows here - each needs replies scripted per opcode:
 //   begin(): getVersion() check and the calibration sequence
 //   resetDCDCworkaround() via setPacketType(): only begin() reaches it; same one-word write as above
@@ -533,4 +606,7 @@ static void runLr2021Tests()
     RUN_TEST(test_lr2021_lora_cad_exit_defines_match_datasheet);
     RUN_TEST(test_lr2021_lora_cad_exit_defines_start_a_cad);
     RUN_TEST(test_lr2021_cad_refused_start_returns_spi_cmd_invalid);
+    RUN_TEST(test_lr2021_patched_loadPatch_skips_wanted_patch_already_running);
+    RUN_TEST(test_lr2021_patched_loadPatch_refuses_another_running_patch);
+    RUN_TEST(test_lr2021_patched_loadPatch_consumes_armed_request);
 }

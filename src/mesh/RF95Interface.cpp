@@ -196,8 +196,7 @@ bool RF95Interface::init()
 // recovery of a chip that lost its state.
 bool RF95Interface::reinitChip()
 {
-    // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
-    // config value, and the recovery path reaches begin() without passing through the params clamp
+    // Recovery reaches begin() without the params path, so convert the resolved path power here.
     limitPower(RF95_MAX_POWER);
 #ifndef USE_RF95_RFO
     // PA_BOOST takes 2-17 dBm or exactly 20 dBm: RadioLib rejects 18 and 19 (CN's limit is 19)
@@ -354,7 +353,8 @@ int16_t RF95Interface::trySetStandby()
 void RF95Interface::setStandby()
 {
     int16_t err = trySetStandby();
-    assert(err == RADIOLIB_ERR_NONE);
+    if (err != RADIOLIB_ERR_NONE)
+        standbyFailed();
 }
 
 /** We override to turn on transmitter power as needed.
@@ -368,6 +368,8 @@ void RF95Interface::configHardwareForSend()
 
 void RF95Interface::startReceive()
 {
+    if (holdReceiveForPeer())
+        return; // the peer is transmitting; the end of that starts RX
     setTransmitEnable(false);
     int16_t err = trySetStandby();
     if (err == RADIOLIB_ERR_NONE)
@@ -389,7 +391,7 @@ void RF95Interface::startReceive()
     RadioLibInterface::startReceive();
 
     // Must be done AFTER, starting receive, because startReceive clears (possibly stale) interrupt pending register bits
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag();
 }
 
@@ -399,7 +401,7 @@ bool RF95Interface::isChannelActive()
     setTransmitEnable(false);
     int16_t result = trySetStandby(); // needed for smooth transition
     if (result == RADIOLIB_ERR_NONE) {
-        result = lora->scanChannel();
+        result = scanChannelBounded(ChannelScanConfig_t{}); // the SX127x has nothing to configure
 
         if (result == RADIOLIB_PREAMBLE_DETECTED) {
             // LOG_DEBUG("Channel is busy");

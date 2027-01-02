@@ -3,7 +3,6 @@
 #include "Observer.h"
 #include "ProtobufModule.h"
 #include "RadioInterface.h"
-#include "RadioTxHook.h"
 #include "concurrency/OSThread.h"
 #include "mesh/generated/meshtastic/mesh_beacon.pb.h"
 #include "mesh/generated/meshtastic/module_config.pb.h"
@@ -14,6 +13,7 @@
 #define MESH_BEACON_FLAG_BROADCAST_ENABLED meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_BROADCAST_ENABLED
 #define MESH_BEACON_FLAG_LEGACY_SPLIT meshtastic_ModuleConfig_MeshBeaconConfig_Flags_FLAG_LEGACY_SPLIT
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
 // Sidecar entry pairing a packet ID with target radio settings for beacon TX. The channel is not here:
 // the packet is addressed at its channel-table index, so perhapsEncode() keys it like any other packet.
 typedef struct {
@@ -36,16 +36,15 @@ typedef struct {
     // False keeps the node's custom modem params, for a target that names no preset on a node not using one.
     bool usePreset;
 } MeshBeaconModule_TargetRadioSettings;
+#endif
 
-/**
- * Base class: holds the radio-switching sidecar table and static helpers.
- * The sidecar avoids touching MeshPacket proto fields for per-packet radio state.
- */
+/** Beacon configuration helpers shared by target path setup and offer validation. */
 class MeshBeaconModule
 {
   public:
     MeshBeaconModule();
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     /**
      * Reconfigure the radio for beacon TX, or restore to original config if p is NULL.
      * Returns true if the radio was reconfigured (caller must re-run transmit delay for CCA).
@@ -69,13 +68,13 @@ class MeshBeaconModule
 
     /**
      * Returns true if the sidecar table contains an entry for this packet's ID.
-     * Used via MeshBeaconTxHook to keep the driver from listening while a beacon is queued.
+     * Used via RadioPathHooks to keep the driver from listening while a beacon is queued.
      */
     static bool hasTargetRadioSettings(const meshtastic_MeshPacket *p);
 
     /**
      * Remove the sidecar entry for this packet after it has been sent.
-     * Called via MeshBeaconTxHook once the driver is done with the packet.
+     * Called via RadioPathHooks once the driver is done with the packet.
      */
     static void clearTargetRadioSettings(const meshtastic_MeshPacket *p);
 
@@ -87,6 +86,7 @@ class MeshBeaconModule
      * packet (normal traffic is never affected).
      */
     static bool beaconTxConfigInvalid(const meshtastic_MeshPacket *p);
+#endif
 
     /**
      * The region that runs preset from region: region itself, its EU sibling, or nullptr. Without usePreset the preset
@@ -114,7 +114,7 @@ class MeshBeaconModule
     // The name a beacon channel transmits under: its own, or for a blank-named channel the target preset's.
     static void beaconChannelName(const meshtastic_ChannelSettings &ch, meshtastic_Config_LoRaConfig_ModemPreset preset,
                                   char (&out)[sizeof(meshtastic_ChannelSettings::name)], bool usePreset = true);
-
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     static meshtastic_Config_LoRaConfig_ModemPreset originalModemPreset;
     static uint16_t originalLoraChannel;
     static meshtastic_Config_LoRaConfig_RegionCode originalRegion;
@@ -122,21 +122,8 @@ class MeshBeaconModule
     static int8_t originalTxPower;
     static uint32_t originalBandwidth;
     static bool originalUsePreset;
+#endif
 };
-
-/**
- * Carries the beacon's radio switching into the radio driver's TX lifecycle, so the driver holds no
- * beacon-specific code. One instance is created with the beacon modules and registers itself.
- */
-class MeshBeaconTxHook : public RadioTxHook
-{
-  public:
-    PreTxAction beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p) override;
-    bool holdsRadio(const meshtastic_MeshPacket *p) override;
-    void packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *p) override;
-};
-
-extern MeshBeaconTxHook *meshBeaconTxHook;
 
 /**
  * Broadcaster: periodically sends MeshBeacon packets on the configured preset/channel.

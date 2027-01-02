@@ -19,6 +19,8 @@ template <class T> class SX128xInterface : public RadioLibInterface
 
     virtual bool wideLora() override;
 
+    bool regionCorrectionRequired() const override { return regionCorrectionPending; }
+
     /// SX128x is a 2.4 GHz-only chip; it cannot tune sub-GHz regions
     virtual bool supportsSubGhz() override { return false; }
 
@@ -69,6 +71,9 @@ template <class T> class SX128xInterface : public RadioLibInterface
      */
     virtual void configHardwareForSend() override;
 
+    /** Switch interleaving first if this frame needs it */
+    int16_t launchTransmit(size_t numbytes) override;
+
     /**
      * Add SNR data to received messages
      */
@@ -90,6 +95,8 @@ template <class T> class SX128xInterface : public RadioLibInterface
     void applyCadDetPeak();
 
   private:
+    bool regionCorrectionPending = false;
+
     /** Program all modem parameters into the chip; returns the first RadioLib error, or RADIOLIB_ERR_NONE */
     int16_t programModemParams();
 

@@ -2,7 +2,9 @@
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "PowerMon.h"
-#include "RadioTxHook.h"
+#include "RadioPathHook.h"
+#include "RadioPathService.h"
+#include "Router.h"
 #include "SPILock.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
@@ -13,6 +15,7 @@
 #include "error.h"
 #include "main.h"
 #include "mesh-pb-constants.h"
+#include <cmath>
 #include <pb_decode.h>
 #include <pb_encode.h>
 
@@ -56,11 +59,79 @@ void LockingArduinoHal::spiTransfer(uint8_t *out, size_t len, uint8_t *in)
 }
 #endif
 
+/// An untimed wait for one radio's BUSY. Per pin and task: the other radio's readout task runs commands in the middle of it.
+struct BusyWait {
+    uint32_t pin = RADIOLIB_NC;
+    bool high = false; // found high since `since`, by `task`
+    uint32_t since = 0;
+    void *task = nullptr;
+};
+static BusyWait busyWaits[2];
+
+#ifdef PIO_UNIT_TESTING
+void *LockingArduinoHal::testTask;
+#endif
+static void *currentTask()
+{
+#if defined(PIO_UNIT_TESTING)
+    return LockingArduinoHal::testTask;
+#elif defined(HAS_FREE_RTOS)
+    return xTaskGetCurrentTaskHandle();
+#else
+    return nullptr;
+#endif
+}
+
+void LockingArduinoHal::watchBusyPin(uint32_t pin)
+{
+    if (pin == RADIOLIB_NC)
+        return;
+    for (BusyWait &wait : busyWaits) {
+        if (wait.pin == RADIOLIB_NC || wait.pin == pin) {
+            wait.pin = pin;
+            return;
+        }
+    }
+}
+
+uint32_t LockingArduinoHal::limitBusyWait(uint32_t pin, uint32_t level)
+{
+    for (BusyWait &wait : busyWaits) {
+        if (wait.pin != pin)
+            continue;
+        if (!level) {
+            wait.high = false;
+        } else if (!wait.high || wait.task != currentTask()) {
+            wait.since = Time::getMillis();
+            wait.task = currentTask();
+            wait.high = true;
+        } else if (Throttle::hasElapsed(wait.since, BUSY_WAIT_LIMIT_MS)) {
+            LOG_ERROR("Radio BUSY (pin %u) stuck high", (unsigned)pin);
+            wait.high = false;
+            return 0;
+        }
+        break;
+    }
+    return level;
+}
+
+void LockingArduinoHal::noteTimedWait()
+{
+    for (BusyWait &wait : busyWaits)
+        if (wait.high && wait.task == currentTask())
+            wait.high = false;
+}
+
 RadioLibInterface::RadioLibInterface(LockingArduinoHal *hal, RADIOLIB_PIN_TYPE cs, RADIOLIB_PIN_TYPE irq, RADIOLIB_PIN_TYPE rst,
                                      RADIOLIB_PIN_TYPE busy, PhysicalLayer *_iface)
     : NotifiedWorkerThread("RadioIf"), csPin(cs), module(hal, cs, irq, rst, busy), iface(_iface)
 {
+#if MESHTASTIC_MAX_RADIOS > 1
+    (buildingRadio1 ? secondInstance : instance) = this;
+#else
     instance = this;
+#endif
+    LockingArduinoHal::watchBusyPin(busy);
 
 #if RADIO_SPI_BULK && !ARCH_PORTDUINO
     LOG_INFO("RADIO_SPI_BULK: one SPI transfer per radio command");
@@ -106,12 +177,12 @@ uint32_t RadioLibInterface::tcxoStartupDelayUs()
 #define YIELD_FROM_ISR(x) portYIELD_FROM_ISR(x)
 #endif
 
-void INTERRUPT_ATTR RadioLibInterface::isrLevel0Common(PendingISR cause)
+void INTERRUPT_ATTR RadioLibInterface::isrLevel0Common(RadioLibInterface *radio, PendingISR cause)
 {
-    instance->disableInterrupt();
+    radio->disableInterrupt();
 
     BaseType_t xHigherPriorityTaskWoken;
-    instance->notifyFromISR(&xHigherPriorityTaskWoken, cause, true);
+    radio->notifyFromISR(&xHigherPriorityTaskWoken, cause, true);
 
     /* Force a context switch if xHigherPriorityTaskWoken is now set to pdTRUE.
     The macro used to do this is dependent on the port and may be called
@@ -124,14 +195,61 @@ void INTERRUPT_ATTR RadioLibInterface::isrRxLevel0()
     // With a readout task, it takes the frame out of the radio, and the interrupt stays enabled for the next one
     if (instance->rxDoneFromIsr())
         return;
-    isrLevel0Common(ISR_RX);
+    isrLevel0Common(instance, ISR_RX);
 }
 
 void INTERRUPT_ATTR RadioLibInterface::isrTxLevel0()
 {
     // Before the notify: the handler that would otherwise re-arm RX can wait behind a main-loop hold.
     instance->rearmReceiveFromIsr();
-    isrLevel0Common(ISR_TX);
+    isrLevel0Common(instance, ISR_TX);
+}
+
+#if MESHTASTIC_MAX_RADIOS > 1
+void INTERRUPT_ATTR RadioLibInterface::isrRxLevel1()
+{
+    if (secondInstance->rxDoneFromIsr())
+        return;
+    isrLevel0Common(secondInstance, ISR_RX);
+}
+
+void INTERRUPT_ATTR RadioLibInterface::isrTxLevel1()
+{
+    secondInstance->rearmReceiveFromIsr();
+    isrLevel0Common(secondInstance, ISR_TX);
+}
+
+RadioLibInterface *RadioLibInterface::secondInstance;
+bool RadioLibInterface::buildingRadio1;
+
+void RadioLibInterface::setRadioIndex(uint8_t index)
+{
+    assert(!isrEverArmed && index < MESHTASTIC_MAX_RADIOS);
+    RadioInterface::setRadioIndex(index);
+    if (instance == this)
+        instance = nullptr;
+    if (secondInstance == this)
+        secondInstance = nullptr;
+    (index == 0 ? instance : secondInstance) = this;
+}
+#endif
+
+RadioLibInterface::InterruptCallback RadioLibInterface::isrRxCallback() const
+{
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (radioIndex == 1)
+        return isrRxLevel1;
+#endif
+    return isrRxLevel0;
+}
+
+RadioLibInterface::InterruptCallback RadioLibInterface::isrTxCallback() const
+{
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (radioIndex == 1)
+        return isrTxLevel1;
+#endif
+    return isrTxLevel0;
 }
 
 /** Our ISR code currently needs this to find our active instance
@@ -148,12 +266,126 @@ bool RadioLibInterface::usesPin(uint32_t pin) const
     return false;
 }
 
+#if MESHTASTIC_MAX_RADIOS > 1
+void RadioLibInterface::setTransmitPeer(RadioLibInterface *peer, bool sharedPa)
+{
+    transmitPeer = peer;
+    peerSharesPa = sharedPa;
+}
+
+bool RadioLibInterface::mustIdlePeer() const
+{
+    // By band, not by frequency: a transmitter a few MHz away can overload, or damage, a receiver next to it
+    return peerSharesPa || getRegion(resolvedPath.region)->wideLora == getRegion(transmitPeer->resolvedPath.region)->wideLora;
+}
+
+bool RadioLibInterface::receptionPending()
+{
+    RadioSequence seq(this);
+    // After a CAD handoff the chip is already receiving what the scan detected, before any flag says so
+    return isReceiving && (cadHandoffRxStart || iface->checkIrq(RADIOLIB_IRQ_RX_DONE) == 1 || isActivelyReceiving());
+}
+
+/** Two looks further apart than this saw separate receptions, not one that never ends. */
+static constexpr uint32_t PEER_BUSY_STALE_MS = 60000;
+
+bool RadioLibInterface::beginCoordinatedTransmit()
+{
+    if (!transmitPeer || transmitPeer->disabled || !mustIdlePeer()) {
+        peerBusySince = 0;
+        return true;
+    }
+    RadioSequence peerSeq(transmitPeer); // one step: its readout task must not take a frame between the check and the standby
+    if (transmitPeer->isSending())
+        return false;
+    if (transmitPeer->receptionPending()) {
+        // A chip that has died can answer "receiving" for ever, and must not silence this radio with it
+        const uint32_t now = Time::stampMillis();
+        if (!peerBusySince || Throttle::hasElapsed(peerBusyLookMs, PEER_BUSY_STALE_MS) ||
+            peerBusyRxGoodMs != transmitPeer->lastRxGoodMs)
+            peerBusySince = now; // a new reception
+        peerBusyLookMs = now;
+        peerBusyRxGoodMs = transmitPeer->lastRxGoodMs;
+        if (!Throttle::hasElapsed(peerBusySince, 4 * transmitPeer->maxRxFrameMsec()))
+            return false;
+        LOG_WARN("Radio %u has been receiving for %us, transmit anyway", (unsigned)transmitPeer->radioIndex,
+                 (unsigned)((now - peerBusySince) / 1000));
+    }
+    peerBusySince = 0;
+    holdsAir = true;
+    transmitPeer->suspendForPeerTransmit();
+    return true;
+}
+
+void RadioLibInterface::endCoordinatedTransmit()
+{
+    holdsAir = false;
+    if (transmitPeer)
+        transmitPeer->resumeAfterPeerTransmit(); // also one that moved into our band and waits, which we never stopped
+}
+
+void RadioLibInterface::endStuckTransmit()
+{
+    if (!transmitPeer || !sendingPacket || Throttle::isWithinTimespanMs(lastTxStart, 2 * txCapturedAirtimeMsec + 5000))
+        return;
+    LOG_ERROR("Radio %u never finished sending", (unsigned)radioIndex);
+    RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_TRANSMIT_FAILED);
+    (void)iface->standby(); // before the peer starts to listen again
+    if (radioIndex != 0 && ++stuckTransmits >= MAX_RADIO1_RECOVERY_FAILURES) {
+        RadioInterface::disable();
+        return;
+    }
+    completeSending();
+    rxOffline = true;
+    periodicRadioMaintenance(); // re-inits it, and ends in a reboot, or in giving up on a radio 1, if it stays deaf
+    setTransmitDelay();         // for the packets behind it, as no TX_DONE will do it
+}
+
+void RadioLibInterface::suspendForPeerTransmit()
+{
+    RadioSequence seq(this);
+    // Not the driver's setStandby(): that runs pending notifications, and one could start a transmission here
+    disableInterrupt();
+    const int16_t err = iface->standby();
+    if (err != RADIOLIB_ERR_NONE) // it has stopped answering, so waiting for it would only stop this radio too
+        LOG_WARN("Radio %u standby for its peer's TX failed, error=%d", (unsigned)radioIndex, err);
+    isReceiving = false;
+    peerBusySince = 0; // the reception we may have been waiting for is over
+    receiveHeld = true;
+    activeReceiveStart = 0;
+    preambleHoldStart = 0;
+    preambleHoldHeaderSeen = false;
+    discardUnreadRxFrame();
+    RadioLibInterface::setStandby();
+}
+
+void RadioLibInterface::resumeAfterPeerTransmit()
+{
+    if (!receiveHeld)
+        return;
+    receiveHeld = false;
+    if (disabled || rxPaused || isSending())
+        return; // resumePathWork() restarts a paused radio
+    RadioSequence seq(this);
+    startReceive();
+}
+#endif
+
 /** At most one busyRx deferral line per this interval; the line carries the count it stands for. */
 #define BUSY_RX_LOG_INTERVAL_MS 30000
 
 /** Could we send right now (i.e. either not actively receiving or transmitting)? */
 bool RadioLibInterface::canSendImmediately()
 {
+    if (peerHoldsAir())
+        return false; // our receiver is off until it ends, so a scan would hear nothing either
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (setupLost) {
+        preambleHoldStart = 0;
+        return false;
+    }
+#endif
+
     // We wait _if_ we are partially though receiving a packet (rather than just merely waiting for one).
     // To do otherwise would be doubly bad because not only would we drop the packet that was on the way in,
     // we almost certainly guarantee no one outside will like the packet we are sending.
@@ -194,8 +426,67 @@ bool RadioLibInterface::canSendImmediately()
         return true;
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+uint32_t RadioLibInterface::receivePathPacketMsec(const RadioPath &path, uint32_t totalPacketLen, uint8_t codingRate,
+                                                  bool crcEnabled) const
+{
+    DataRate_t dr = {};
+    dr.lora.spreadingFactor = path.spreadFactor;
+    dr.lora.bandwidth = path.bandwidthKHz;
+    dr.lora.codingRate = codingRate;
+    PacketConfig_t pc = {};
+    pc.lora.preambleLength = path.preambleLength;
+    pc.lora.implicitHeader = (path.flags & RADIO_PATH_FLAG_EXPLICIT_HEADER) == 0;
+    pc.lora.crcEnabled = crcEnabled;
+    pc.lora.ldrOptimize = (path.flags & RADIO_PATH_FLAG_LDRO) != 0;
+    const RadioLibTime_t usec = iface->calculateTimeOnAir(modemType, dr, pc, totalPacketLen);
+    if (!isRadioLibTimeError(usec))
+        return (usec + 999) / 1000;
+    RadioPath fallback = path;
+    fallback.codingRate = codingRate;
+    if (crcEnabled)
+        fallback.flags |= RADIO_PATH_FLAG_CRC;
+    else
+        fallback.flags &= (uint16_t)~RADIO_PATH_FLAG_CRC;
+    return radioPathTimeOnAirMsec(fallback, totalPacketLen);
+}
+#endif
+
+uint32_t RadioLibInterface::receiveMaxPacketTimeMsec(uint32_t totalPacketLen)
+{
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    return getPacketTime(totalPacketLen);
+#else
+    RadioPath paths[MAX_RADIO_PATHS];
+    const uint8_t count = armedReceivePaths(paths, MAX_RADIO_PATHS);
+    if (count <= 1)
+        return getPacketTime(totalPacketLen);
+    uint32_t maxMsec = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        const uint32_t msec = receivePathPacketMsec(paths[i], totalPacketLen, paths[i].codingRate, true);
+        if (msec > maxMsec)
+            maxMsec = msec;
+    }
+    return maxMsec ? maxMsec : getPacketTime(totalPacketLen);
+#endif
+}
+
 uint32_t RadioLibInterface::maxRxFrameMsec()
 {
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    RadioPath paths[MAX_RADIO_PATHS];
+    const uint8_t count = armedReceivePaths(paths, MAX_RADIO_PATHS);
+    if (count > 1) {
+        uint32_t maxMsec = 0;
+        for (uint8_t i = 0; i < count; i++) {
+            const uint32_t msec = receivePathPacketMsec(paths[i], MAX_LORA_PAYLOAD_LEN, 8, true);
+            if (msec > maxMsec)
+                maxMsec = msec;
+        }
+        if (maxMsec)
+            return maxMsec;
+    }
+#endif
     // A sender's header can carry any CR up to 4/8, and a hold starts before that header can be read.
     DataRate_t dr = getDataRate();
     const uint8_t ourCR = dr.lora.codingRate;
@@ -235,8 +526,22 @@ bool RadioLibInterface::preambleHoldPeekable()
 {
     // A frame we could decode has shown its header by now, so what is left is noise or LoRa we cannot read. Neither is
     // worth the rest of a max-frame hold: let the pre-TX CAD listen and decide (#11933).
-    return preambleHoldActive() && !preambleHoldHeaderSeen &&
-           Throttle::hasElapsed(preambleHoldStart, preambleHeaderGraceMsec(sf, bw, preambleLength));
+    uint32_t graceMsec = preambleHeaderGraceMsec(sf, bw, preambleLength);
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    RadioPath paths[MAX_RADIO_PATHS];
+    const uint8_t count = armedReceivePaths(paths, MAX_RADIO_PATHS);
+    if (count > 1) {
+        graceMsec = 0;
+        for (uint8_t i = 0; i < count; i++) {
+            const uint32_t grace = preambleHeaderGraceMsec(paths[i].spreadFactor, paths[i].bandwidthKHz, paths[i].preambleLength);
+            if (grace > graceMsec)
+                graceMsec = grace;
+        }
+        if (!graceMsec)
+            graceMsec = preambleHeaderGraceMsec(sf, bw, preambleLength);
+    }
+#endif
+    return preambleHoldActive() && !preambleHoldHeaderSeen && Throttle::hasElapsed(preambleHoldStart, graceMsec);
 }
 
 bool RadioLibInterface::receiveDetected(uint16_t irq, unsigned long syncWordHeaderValidFlag, unsigned long preambleDetectedFlag)
@@ -273,6 +578,11 @@ bool RadioLibInterface::receiveDetected(uint16_t irq, unsigned long syncWordHead
 /// bluetooth comms code.  If the txmit queue is empty it might return an error
 ErrorCode RadioLibInterface::send(meshtastic_MeshPacket *p)
 {
+    if (rxPaused) {
+        LOG_WARN("Drop TX during owner path transaction");
+        packetPool.release(p);
+        return ERRNO_DISABLED;
+    }
 
 #ifndef DISABLE_WELCOME_UNSET
 
@@ -326,7 +636,7 @@ ErrorCode RadioLibInterface::send(meshtastic_MeshPacket *p)
     // to avoid collisions and implement timing-based flooding.
     // Only allow shortening a pending TX timer when the front packet changed so
     // queuing behind an existing front packet does not re-roll its contention delay.
-    setTransmitDelay(txQueue.getFront() != prevFront);
+    setTransmitDelay(!txQueue.frontIs(prevFront));
 
     return res;
 #else
@@ -359,6 +669,18 @@ bool RadioLibInterface::canSleep(bool deepSleep)
     return res;
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+void RadioLibInterface::resumePathWork()
+{
+    RadioSequence seq(this);
+    if (rxPaused) {
+        rxPaused = false;
+        if (!disabled)
+            startReceive();
+    }
+}
+#endif
+
 /** Allow other firmware components to ask whether we are currently sending a packet
 Initially implemented to protect T-Echo's capacitive touch button from spurious presses during tx
 */
@@ -366,6 +688,67 @@ bool RadioLibInterface::isSending()
 {
     return sendingPacket != NULL;
 }
+
+void RadioLibInterface::undoStart()
+{
+    RadioSequence seq(this); // so the task is waiting, not part way through a readout
+    disableInterrupt();
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    if (rxReadoutTask)
+        vTaskDelete(rxReadoutTask);
+    rxReadoutTask = nullptr;
+    rxReadoutTaskTried = false;
+#endif
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    abandonWork(); // a captured frame holds its path, and the path table can't change until it lets go
+#endif
+}
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+void RadioLibInterface::abandonWork()
+{
+    RadioSequence seq(this);
+    rxPaused = true; // until resumePathWork(), which a failed radio never gets
+    disableInterrupt();
+    meshtastic_MeshPacket *p;
+    while ((p = txQueue.dequeue()) != nullptr)
+        packetPool.release(p);
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    rxRearmFromTaskPending = false;
+    // Only entries the consumer has not taken own a path reference; taken slots were cleared on dequeue.
+    uint8_t tail = rxRingTail;
+    const uint8_t head = rxRingHead;
+    while (tail != head) {
+        if (rxContextIsValid(rxRing[tail].info.rx))
+            RadioPathHooks::releasePath(rxRing[tail].info.rx.path);
+        rxRing[tail].info = CapturedRxInfo{};
+        tail = (uint8_t)((tail + 1) % rxRingSize);
+    }
+    rxRingHead = rxRingTail = 0;
+#endif
+}
+
+void RadioLibInterface::dropPathWork()
+{
+    RadioSequence seq(this);
+    // Quiesce ingress before publication: ignore pending IRQ/readout work until explicit resumePathWork().
+    rxPaused = true;
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    rxRearmFromTaskPending = false;
+#endif
+    disableInterrupt();
+    if (sendingPacket != nullptr) {
+        (void)iface->standby(); // off the air before completeSending() lets the other radio listen again
+        completeSending();      // releases the active packet and restores any target path through the hook
+        rxPaused = true;
+        disableInterrupt();
+    }
+    restorePendingPath();
+    setStandby();
+    isReceiving = false;
+    abandonWork();
+}
+#endif
 
 /** Attempt to cancel a previously sent packet.  Returns true if a packet was found we could cancel */
 bool RadioLibInterface::cancelSending(NodeNum from, PacketId id)
@@ -378,11 +761,22 @@ bool RadioLibInterface::cancelSendingTo(NodeNum from, PacketId id, NodeNum to)
     return releaseCancelled(txQueue.remove(from, id, true, true, 0, to), id);
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+bool RadioLibInterface::cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path)
+{
+    return releaseCancelled(txQueue.remove(from, id, true, true, 0, 0, &path), id);
+}
+
+bool RadioLibInterface::cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path)
+{
+    return releaseCancelled(txQueue.remove(from, id, true, true, 0, to, &path), id);
+}
+#endif
+
 bool RadioLibInterface::releaseCancelled(meshtastic_MeshPacket *p, PacketId id)
 {
     if (p) {
-        RadioTxHooks::packetReleased(this, p);
-        packetPool.release(p); // free the packet we just removed
+        RadioPathHooks::dropQueued(*this, *p); // free the packet we just removed
     }
 
     bool result = (p != NULL);
@@ -395,6 +789,13 @@ bool RadioLibInterface::findInTxQueue(NodeNum from, PacketId id)
 {
     return txQueue.find(from, id);
 }
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+bool RadioLibInterface::findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path)
+{
+    return txQueue.find(from, id, &path);
+}
+#endif
 
 void RadioLibInterface::updateNoiseFloor()
 {
@@ -559,6 +960,10 @@ static constexpr bool txTimerOverwrite = false;
 // cppcheck-suppress constParameterPointer ; a function pointer can't meaningfully point to const
 bool RadioLibInterface::isIsrTxCallback(void (*callback)())
 {
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (callback == isrTxLevel1)
+        return true;
+#endif
     return callback == isrTxLevel0;
 }
 
@@ -583,6 +988,9 @@ void RadioLibInterface::deliverPendingIrqFromPoll(PendingISR cause)
 
 void RadioLibInterface::onNotify(uint32_t notification)
 {
+    // Owner commit keeps ingress and TX paused until resumePathWork(); pending IRQs must not rearm or transmit.
+    if (rxPaused)
+        return;
     // Frames the readout task captured whose ISR_RX a later notification overwrote. Deliver them, and re-arm as ISR_RX
     // would unless this thread has moved the radio on.
     if (notification != ISR_RX && deliverCapturedFrames() && isReceiving)
@@ -593,20 +1001,22 @@ void RadioLibInterface::onNotify(uint32_t notification)
         // The chip is deaf in standby until startReceive(), so the airtime log and printPacket() wait until after it.
         meshtastic_MeshPacket *sent;
         {
-            // The detach and the re-arm are one sequence: a readout between them would clear the flags the arm
-            // sets up, and the hook's pre-stage switch must not land mid-readout either. The adopt below needs it
-            // too: inside it the readout task cannot be partway through the re-arm it is taking over.
+            // The detach, target restore and re-arm are one sequence: a readout between them would clear the flags
+            // the arm sets up, and the next packet must not key up before the listen path is restored.
             RadioSequence seq(this);
-            sent = handleTransmitInterrupt(); // radio already back on the home config
-            // Let the hooks pre-stage the radio for the NEXT queued packet. Not required for correctness -
-            // TRANSMIT_DELAY_COMPLETED asks again before the scan, which is where the answer is acted on -
-            // but it keeps the post-TX listen window on the channel we are about to transmit on.
-            (void)RadioTxHooks::beforeTransmit(this, txQueue.getFront());
-            if (!adoptReceiveArmedFromIsr())
+            if (rxPaused)
+                break;
+            sent = handleTransmitInterrupt(); // already back on the listen path
+            if (!disabled && (setupLost || !adoptReceiveArmedFromIsr()))
                 startReceive();
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+            finishSentPacket(sent); // still in the sequence: until it is freed, sent pins the path table
+#endif
         }
         setTransmitDelay();
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
         finishSentPacket(sent); // outside the lock: it only logs airtime and prints
+#endif
         break;
     }
     case ISR_RX: {
@@ -615,12 +1025,15 @@ void RadioLibInterface::onNotify(uint32_t notification)
         // below would strand a queued packet until the next send() or radio interrupt happened to re-arm its timer.
         bool rearmWanted = true;
         if (rxReadoutActive()) {
+            if (rxPaused)
+                rearmWanted = false;
             // The readout task has already taken the frames out of the radio, so this makes no RadioLib calls and
             // deliberately runs outside the radio-sequence lock: it enqueues packets, and holding the lock across
             // that would delay the next readout for no reason.
             // A CAD handoff's frame among these ends its wait (handleReceiveInterrupt() clears cadHandoffRxStart).
-            deliverCapturedFrames();
-            if (!isReceiving) {
+            if (!rxPaused)
+                deliverCapturedFrames();
+            if (!isReceiving || rxPaused) {
                 rearmWanted = false; // this thread has since moved the radio on (a scan or a TX): leave it there
             } else if (cadHandoffRxStart) {
                 // No frame for the handoff. Its RX is still running, unless it ended without one, which the task leaves
@@ -640,7 +1053,8 @@ void RadioLibInterface::onNotify(uint32_t notification)
             // rearmReceive() picks that RX back up instead of standing by first, so a second packet that is already
             // arriving is not aborted; the others restart RX.
             RadioSequence seq(this);
-            rearmReceive();
+            if (!rxPaused)
+                rearmReceive();
         }
         setTransmitDelay();
         break;
@@ -648,12 +1062,21 @@ void RadioLibInterface::onNotify(uint32_t notification)
     case ISR_POLL_TICK:
         handleSoftwareLoraIrqPoll();
         break;
-    case TRANSMIT_DELAY_COMPLETED:
+    case TRANSMIT_DELAY_COMPLETED: {
+        RadioSequence seq(this);
+        if (rxPaused)
+            break;
         if (txStageDueMs) {
             // Brought forward by scheduleTransmitDelayCompleted(): stage, then wait until the backoff really ends
             const uint32_t dueMs = txStageDueMs;
             txStageDueMs = 0;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
             stageTxEarly(txQueue.getFront());
+#else
+            meshtastic_MeshPacket frontSnapshot;
+            if (txQueue.frontSnapshot(frontSnapshot))
+                stageTxEarly(&frontSnapshot);
+#endif
             const uint32_t now = Time::getMillis();
             if (!Throttle::deadlinePassedAt(now, dueMs)) {
                 notifyLater(dueMs - now, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
@@ -672,51 +1095,52 @@ void RadioLibInterface::onNotify(uint32_t notification)
             if (!clear && !peek) {
                 setTransmitDelay(); // currently Rx/Tx-ing: reset random delay
             } else {
-                meshtastic_MeshPacket *txp = txQueue.getFront();
-                assert(txp);
                 const uint32_t now = Time::getMillis();
-                // Not `long remaining = tx_after - Time::getMillis()`: that uint32_t subtraction widens to
-                // ~4.29e9 where long is 64-bit (portduino), rescheduling a due packet ~49.7 days out.
-                if (txp->tx_after && !Throttle::deadlinePassedAt(now, txp->tx_after)) {
-                    // There's still some delay pending on this packet, so resume waiting for it to elapse
-                    notifyLater(txp->tx_after - now, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
-                } else if (const RadioTxHook::PreTxAction action = RadioTxHooks::beforeTransmit(this, txp);
-                           action == RadioTxHook::PRETX_DROP) {
-                    // A module refuses this packet on the radio config we are holding: drop it rather
-                    // than transmit it, and move on to the next queued packet.
-                    meshtastic_MeshPacket *bad = txQueue.dequeue();
-                    LOG_DEBUG("Drop Tx packet 0x%08x, refused before transmit", bad->id);
-                    RadioTxHooks::packetReleased(this, bad);
-                    packetPool.release(bad);
-                    setTransmitDelay();
-                } else if (action == RadioTxHook::PRETX_DEFER) {
-                    setTransmitDelay(); // the radio config moved, so re-run the delay and scan on it
-                } else {
-                    // The scan and the transmit it decides are one sequence: a readout landing between them would
-                    // clear the flags startTransmit() is about to set up, or on SX128x leave the chip in standby.
-                    RadioSequence seq(this);
-                    // Listen-before-talk: a CAD preamble scan immediately before we key up.
-                    LOG_DEBUG_RADIO("CAD arm");
-                    scanForTx = txp;
-                    const bool channelActive = isChannelActive();
-                    scanForTx = nullptr;
-                    if (channelActive) { // currently traffic on the channel?
-                        LOG_DEBUG_RADIO("CAD busy");
-                        // Beacon target or not: reconfigureForBeaconTX() already left RX running on that
-                        // config, so skipping this only ever left the node deaf in standby.
-                        rearmReceive();
+                // Inspection, deadline check and reservation are one queue-locked step, and the reservation happens
+                // while holding the radio sequence so owner drain cannot miss a reserved packet.
+                uint32_t waitMs = 0;
+                meshtastic_MeshPacket *txp = txQueue.reserveFrontReady(now, waitMs);
+                if (!txp) {
+                    if (waitMs)
+                        notifyLater(waitMs, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+                    else
                         setTransmitDelay();
+                } else {
+                    restorePendingPath(); // a handoff that is still open has lost to this packet
+                    bool retuned = false;
+                    if (!RadioPathHooks::prepareTx(*this, *txp, &retuned)) {
+                        RadioPathHooks::finishTx(*this, *txp, TxOutcome::Dropped);
+                        setTransmitDelay();
+                    } else if (retuned) {
+                        txQueue.requeueReserved(txp);
+                        setTransmitDelay(); // the radio config moved, so re-run the delay and scan on it
                     } else {
-                        LOG_DEBUG_RADIO("CAD free");
-                        if (peek)
-                            LOG_DEBUG_RADIO("Preamble hold released, CAD clear %ums after the sighting",
-                                            Time::getMillis() - peekHoldStart);
-                        // Send any outgoing packets we have ready as fast as possible to keep the time between channel scan and
-                        // actual transmission as short as possible
-                        txp = txQueue.dequeue();
-                        assert(txp);
-                        startSend(txp);
-                        LOG_TRACE("%d packets in TX queue", txQueue.getMaxLen() - txQueue.getFree());
+                        // Listen-before-talk: a CAD preamble scan immediately before we key up.
+                        LOG_DEBUG_RADIO("CAD arm");
+                        scanForTx = txp;
+                        const bool channelActive = isChannelActive();
+                        scanForTx = nullptr;
+                        if (channelActive) { // currently traffic on the channel?
+                            LOG_DEBUG_RADIO("CAD busy");
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+                            // The chip is already receiving what it detected. Going back now would lose that frame.
+                            pathRestorePending = cadHandedToRx && radioPathService.txAttemptSwitched(*this);
+                            if (!pathRestorePending)
+#endif
+                                RadioPathHooks::finishTx(*this, *txp, TxOutcome::Deferred);
+                            txQueue.requeueReserved(txp);
+                            rearmReceive();
+                            setTransmitDelay();
+                        } else {
+                            LOG_DEBUG_RADIO("CAD free");
+                            if (peek)
+                                LOG_DEBUG_RADIO("Preamble hold released, CAD clear after %ums",
+                                                Time::getMillis() - peekHoldStart);
+                            // Send any outgoing packets we have ready as fast as possible to keep the time between channel scan
+                            // and actual transmission as short as possible
+                            startSend(txp);
+                            LOG_TRACE("%d packets in TX queue", txQueue.getMaxLen() - txQueue.getFree());
+                        }
                     }
                 }
             }
@@ -724,6 +1148,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
             // Do nothing, because the queue is empty
         }
         break;
+    }
     default:
         assert(0); // We expected to receive a valid notification from the ISR
     }
@@ -731,50 +1156,65 @@ void RadioLibInterface::onNotify(uint32_t notification)
 
 void RadioLibInterface::setTransmitDelay(bool allowShorten)
 {
-    meshtastic_MeshPacket *p = txQueue.getFront();
-    if (!p) {
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    meshtastic_MeshPacket *front = txQueue.getFront();
+    if (!front)
+        return; // noop if there's nothing in the queue
+    meshtastic_MeshPacket &p = *front;
+    const uint32_t slotMsec = slotTimeMsec;
+#else
+    meshtastic_MeshPacket p;
+    PathRef frontPath;
+    if (!txQueue.frontSnapshot(p, &frontPath)) {
         return; // noop if there's nothing in the queue
     }
+    // The copy has no PacketContext; use the original front packet's bound path for its slot.
+    const uint32_t slotMsec = slotTimeForPathRef(frontPath);
+#endif
 
     // We want all sending/receiving to be done by our daemon thread.
     // We use a delay here because this packet might have been sent in response to a packet we just received.
     // So we want to make sure the other side has had a chance to reconfigure its radio.
 
-    if (p->tx_after) {
+    if (p.tx_after) {
         uint32_t now = Time::getMillis();
-        if (Throttle::deadlinePassedAt(now, p->tx_after)) {
+        if (Throttle::deadlinePassedAt(now, p.tx_after)) {
             // The initial late rebroadcast window has elapsed; use SNR-weighted rebroadcast backoff
             // while keeping tx_after non-zero so normal packets retain queue and eviction priority.
-            p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeighted(p));
+            p.tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeighted(&p, slotMsec));
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+            if (!txQueue.updateFrontTxAfter(p, p.tx_after))
+                return; // cancelled/replaced while planning the timer; the new front schedules itself
+#endif
         }
-        scheduleTransmitDelayCompleted(p->tx_after - now, allowShorten);
-    } else if (p->rx_snr == 0 && p->rx_rssi == 0) {
+        scheduleTransmitDelayCompleted(p.tx_after - now, allowShorten);
+    } else if (p.rx_snr == 0 && p.rx_rssi == 0) {
         /* We assume if rx_snr = 0 and rx_rssi = 0, the packet was generated locally.
          *   This assumption is valid because of the offset generated by the radio to account for the noise
          *   floor.
          */
-        startTransmitTimer(true, allowShorten);
+        startTransmitTimer(true, allowShorten, slotMsec);
     } else {
         // If there is a SNR, start a timer scaled based on that SNR.
-        LOG_TRACE("rx_snr found. hop_limit:%d rx_snr:%f", p->hop_limit, p->rx_snr);
-        startTransmitTimerRebroadcast(p, allowShorten);
+        LOG_TRACE("rx_snr found. hop_limit:%d rx_snr:%f", p.hop_limit, p.rx_snr);
+        startTransmitTimerRebroadcast(&p, allowShorten, slotMsec);
     }
 }
 
-void RadioLibInterface::startTransmitTimer(bool withDelay, bool allowShorten)
+void RadioLibInterface::startTransmitTimer(bool withDelay, bool allowShorten, uint32_t slotMsec)
 {
     // If we have work to do and the timer wasn't already scheduled, schedule it now
     if (!txQueue.empty()) {
-        uint32_t delay = !withDelay ? 1 : getTxDelayMsec();
+        uint32_t delay = !withDelay ? 1 : getTxDelayMsec(slotMsec);
         scheduleTransmitDelayCompleted(delay, allowShorten); // This will implicitly enable
     }
 }
 
-void RadioLibInterface::startTransmitTimerRebroadcast(meshtastic_MeshPacket *p, bool allowShorten)
+void RadioLibInterface::startTransmitTimerRebroadcast(meshtastic_MeshPacket *p, bool allowShorten, uint32_t slotMsec)
 {
     // If we have work to do and the timer wasn't already scheduled, schedule it now
     if (!txQueue.empty()) {
-        uint32_t delay = getTxDelayMsecWeighted(p);
+        uint32_t delay = getTxDelayMsecWeighted(p, slotMsec);
         scheduleTransmitDelayCompleted(delay, allowShorten); // This will implicitly enable
     }
 }
@@ -809,10 +1249,10 @@ void RadioLibInterface::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
                 packetPool.release(p);
             return;
         }
-        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr));
+        p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr, p));
         bool dropped = false;
         if (txQueue.enqueue(p, &dropped)) {
-            LOG_TRACE("Move queued packet to late rebroadcast window %ums from now", (uint32_t)(p->tx_after - millis()));
+            LOG_TRACE("Queue moved to late rebroadcast %ums", (uint32_t)(p->tx_after - millis()));
         } else {
             packetPool.release(p);
         }
@@ -822,36 +1262,71 @@ void RadioLibInterface::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
     }
 }
 
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+void RadioLibInterface::clampToLateRebroadcastWindowOnPath(NodeNum from, PacketId id, const PathRef &path)
+{
+    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, false, 0, 0, &path);
+    if (!p)
+        return;
+    if (shouldRebroadcastEarlyLikeRouter(p)) {
+        if (!txQueue.enqueue(p))
+            packetPool.release(p);
+        return;
+    }
+    p->tx_after = Time::timerEndsAtMillis(getTxDelayMsecWeightedWorst(p->rx_snr, p));
+    bool dropped = false;
+    if (txQueue.enqueue(p, &dropped)) {
+        LOG_TRACE("Queue moved to late rebroadcast %ums", (uint32_t)(p->tx_after - millis()));
+    } else {
+        packetPool.release(p);
+    }
+    if (dropped)
+        txDrop++;
+}
+#endif
+
+static bool releasePendingTXPacket(RadioInterface &iface, meshtastic_MeshPacket *p)
+{
+    if (!p)
+        return false;
+    LOG_DEBUG_RADIO("Drop pending-TX packet 0x%08x, hop limit %d", p->id, p->hop_limit);
+    RadioPathHooks::dropQueued(iface, *p);
+    return true;
+}
+
 /**
  * If there is a packet pending TX in the queue with a worse hop limit, remove it pending replacement with a better version
  * @return Whether a pending packet was removed
  */
 bool RadioLibInterface::removePendingTXPacket(NodeNum from, PacketId id, uint32_t hop_limit_lt)
 {
-    meshtastic_MeshPacket *p = txQueue.remove(from, id, true, true, hop_limit_lt);
-    if (p) {
-        LOG_DEBUG_RADIO("Drop pending-TX packet 0x%08x, hop limit %d", p->id, p->hop_limit);
-        RadioTxHooks::packetReleased(this, p);
-        packetPool.release(p);
-        return true;
-    }
-    return false;
+    return releasePendingTXPacket(*this, txQueue.remove(from, id, true, true, hop_limit_lt));
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+bool RadioLibInterface::removePendingTXPacketOnPath(NodeNum from, PacketId id, uint32_t hop_limit_lt, const PathRef &path)
+{
+    return releasePendingTXPacket(*this, txQueue.remove(from, id, true, true, hop_limit_lt, 0, &path));
+}
+#endif
 
 meshtastic_MeshPacket *RadioLibInterface::handleTransmitInterrupt()
 {
     // Null if we forced the device into standby, which already completed the send.
-    meshtastic_MeshPacket *sent = detachSentPacket();
+    meshtastic_MeshPacket *sent = detachSentPacket(TxOutcome::Sent);
+#if MESHTASTIC_MAX_RADIOS > 1
+    stuckTransmits = 0;
+#endif
     powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn); // But our transmitter is definitely off now
     return sent;
 }
 
 void RadioLibInterface::completeSending()
 {
-    finishSentPacket(detachSentPacket());
+    finishSentPacket(detachSentPacket(TxOutcome::Aborted)); // the transmit interrupt has not come
 }
 
-meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
+meshtastic_MeshPacket *RadioLibInterface::detachSentPacket(TxOutcome outcome)
 {
     // Cleared first: printPacket() in finishSentPacket() can take a long time.
     auto p = sendingPacket;
@@ -859,10 +1334,11 @@ meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
 #ifdef LED_LORA
     digitalWrite(LED_LORA, LED_STATE_OFF);
 #endif
-    // Keep this behind `if (p)`: completeSending() also runs on every setStandby(), where a hook
-    // undoing its own pre-TX switch would recurse back through reconfigure().
-    if (p)
-        RadioTxHooks::packetReleased(this, p);
+    // Behind `if (p)`: completeSending() also runs on every setStandby(), which this restore can call
+    if (p) {
+        endCoordinatedTransmit(); // first: the peer is deaf until then, and the restore below takes a while
+        RadioPathHooks::finishTx(*this, *p, outcome, false);
+    }
     return p;
 }
 
@@ -870,8 +1346,9 @@ void RadioLibInterface::finishSentPacket(meshtastic_MeshPacket *p)
 {
     if (!p)
         return;
-    // Packet has been sent, count it toward our TX airtime utilization.
-    uint32_t xmitMsec = getPacketTime(p);
+    // Packet has been sent, count the PHY actually used for this attempt.
+    uint32_t xmitMsec = txCapturedAirtimeMsec ? txCapturedAirtimeMsec : getPacketTime(p);
+    txCapturedAirtimeMsec = 0;
     airTime->logAirtime(TX_LOG, xmitMsec);
 
     txGood++;
@@ -893,8 +1370,43 @@ static bool readDataLeftIrqFlags(int16_t state)
     return state != RADIOLIB_ERR_NONE && state != RADIOLIB_ERR_CRC_MISMATCH && state != RADIOLIB_ERR_LORA_HEADER_DAMAGED;
 }
 
+/// Whether the chip refused the read or was not there. A data line that floats high reads as RX_DONE for ever, with a full-length
+/// frame behind it each time.
+static bool chipDidNotAnswer(int16_t state)
+{
+    return state == RADIOLIB_ERR_CHIP_NOT_FOUND || state == RADIOLIB_ERR_SPI_CMD_TIMEOUT ||
+           state == RADIOLIB_ERR_SPI_CMD_INVALID || state == RADIOLIB_ERR_SPI_CMD_FAILED;
+}
+
+// Release a captured path reference unless ownership was moved into a packet.
+struct RxPinGuard {
+    PathRef ref;
+    bool owned = false;
+    ~RxPinGuard()
+    {
+        if (owned && ref.valid())
+            RadioPathHooks::releasePath(ref);
+    }
+    void adopt(const PathRef &path)
+    {
+        ref = path;
+        owned = path.valid();
+    }
+};
+
 void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 {
+    RxContext rx;
+    RxPinGuard rxPin;
+    if (captured) {
+        rx = captured->rx;
+        if (rxContextIsValid(rx))
+            rxPin.adopt(rx.path);
+        else if (rxContextIsValid(rx) == false)
+            rx.flags &= (uint8_t)~RX_CONTEXT_VALID; // preserve the physical-capture marker for unknown attribution
+    }
+    if (rxPaused) // rxPin releases a consumed capture's retained path even when ingress is paused
+        return;
     const bool wasCadHandoff = cadHandoffRxStart != 0;
     const bool restartWasPending = rxRestartPending; // by an earlier frame: this one may ask for a restart itself, below
     cadHandoffRxStart = 0;                           // this RX ends the wait either way; the outcome is logged below
@@ -958,9 +1470,28 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         return;
     }
 
-    rxCapturedHeader = captured; // null on the thread path, where the chip still holds this frame's status
-    uint32_t rxMsec = getPacketTime(length, true);
-    rxCapturedHeader = nullptr;
+    auto measureRxAirtime = [&]() -> uint32_t {
+        if (rxContextIsValid(rx)) {
+            uint8_t rxCodingRate = 0;
+            bool hasCRC = true;
+            bool headerInfoValid = false;
+            if (captured) {
+                headerInfoValid = captured->headerInfoValid;
+                rxCodingRate = captured->rxCR;
+                hasCRC = captured->hasCRC;
+            } else {
+                headerInfoValid = readRxHeaderInfo(rxCodingRate, hasCRC);
+            }
+            const uint32_t pathMsec = RadioPathHooks::rxAirtimeMs(rx, (uint32_t)length, rxCodingRate, hasCRC, headerInfoValid);
+            if (pathMsec)
+                return pathMsec;
+        }
+        rxCapturedHeader = captured; // null on the thread path, where the chip still holds this frame's status
+        uint32_t msec = getPacketTime(length, true);
+        rxCapturedHeader = nullptr;
+        return msec;
+    };
+    uint32_t rxMsec = measureRxAirtime();
 
     // The chip checks a payload CRC only when the header says there is one, and every Meshtastic sender sets it
     bool headerOmitsCrc;
@@ -990,9 +1521,29 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
     }
 #endif
 
+    if (!captured && !radioPathService.singlePath()) {
+        RxStatus status;
+        status.detectorValid = readRxDetector(status.detector);
+        rx = RadioPathHooks::captureRx(*this, status);
+        if (rxContextIsValid(rx)) {
+            if (RadioPathHooks::retainPath(rx.path))
+                rxPin.adopt(rx.path);
+            else {
+                rx.path = PathRef{};
+                rx.flags &= (uint8_t)~RX_CONTEXT_VALID; // keep RX_CONTEXT_PHYSICAL for unknown attribution
+            }
+        }
+    }
+
     // readState is readData()'s own verdict, which alone says whether it left the IRQ flags latched
     const int readState = captured ? captured->state : iface->readData((uint8_t *)&radioBuffer, length);
     int state = readState;
+    if (chipDidNotAnswer(readState)) {
+        LOG_ERROR("Radio %u did not answer a read, error=%d", (unsigned)radioIndex, readState);
+        rxBad++;          // no airtime: nothing says there was a frame
+        rxOffline = true; // so that rearmReceive() starts RX afresh, which finds out whether the chip is there
+        return;
+    }
     if (state == RADIOLIB_ERR_NONE && headerOmitsCrc)
         state = RADIOLIB_ERR_LORA_HEADER_DAMAGED; // RadioLib's own verdict for this on SX127x
     if (state == RADIOLIB_ERR_NONE && fifoShort)
@@ -1051,6 +1602,11 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             }
         } else {
             lastFrameToNodeZero = false;
+            // Which path it arrived on is only known now, except for a captured frame, measured on it above
+            if (!captured && rxContextIsValid(rx))
+                rxMsec = measureRxAirtime();
+            if (rxContextIsValid(rx))
+                rx.airtimeMs = rxMsec;
             rxGood++;
             lastRxGoodMs = millis();
             // altered packet with "from == 0" can do Remote Node Administration without permission
@@ -1105,7 +1661,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
 
             airTime->logAirtime(RX_LOG, rxMsec);
 
-            deliverToReceiver(mp);
+            deliverToReceiver(mp, rx);
         }
     }
 }
@@ -1115,6 +1671,13 @@ void RadioLibInterface::startReceive()
 #ifdef MESHTASTIC_RX_READOUT_TASK
     if (!rxReadoutTaskTried)
         startRxReadoutTask();
+#endif
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (setupLost && !chipRecoveryActive) { // a start that did not go through readyToListen()
+        isReceiving = false;
+        rxOffline = true;
+        return;
+    }
 #endif
     isReceiving = true;
     // Drivers only reach here once the chip actually accepted the RX start, so the radio is alive again.
@@ -1133,13 +1696,17 @@ void RadioLibInterface::pollMissedIrqs()
     // The main loop's flag reads are a sequence too: an LR11x0/LR20x0 status read zeroes RadioLib's per-Module SPI widths
     // for its transfer, so a readout landing inside one would take the chip's status bytes for the frame length.
     RadioSequence seq(this);
+    if (rxPaused && radioIndex != 0)
+        return; // no path needs it
     if (isReceiving) {
         checkRxDoneIrqFlag();
         checkCadHandoffTimeout();
         checkStaleRxFlags();
     }
-    if (sendingPacket) {
-        checkTxDoneIrqFlag();
+    if (sendingPacket && !checkTxDoneIrqFlag()) {
+#if MESHTASTIC_MAX_RADIOS > 1
+        endStuckTransmit();
+#endif
     }
 }
 
@@ -1168,8 +1735,29 @@ bool RadioLibInterface::irqPolledOverUsb() const
 #endif
 }
 
+bool RadioLibInterface::restorePendingPath()
+{
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    if (pathRestorePending) {
+        pathRestorePending = false;
+        radioPathService.restoreListen(*this);
+        return true;
+    }
+#endif
+    return false;
+}
+
 void RadioLibInterface::rearmReceive()
 {
+    if (disabled)
+        return; // a listen path that could not be restored put the radio to sleep
+    if (rxOffline) {
+        rxRestartPending = false;
+        cadHandedToRx = false;
+        if (!restorePendingPath())
+            startReceive();
+        return;
+    }
     if (rxBufferSuspect) {
         rxBufferSuspect = false;
         lastFrameToNodeZero = false; // the next reset takes two frames again
@@ -1177,7 +1765,7 @@ void RadioLibInterface::rearmReceive()
             rxRestartPending = false;
             cadHandedToRx = false; // the chip was reset: no RX is running to pick back up
             // A reset that left setup undone is periodicRadioMaintenance()'s to retry, through the recovery ladder
-            if (!rxOffline)
+            if (!rxOffline && !restorePendingPath())
                 startReceive();
             return;
         }
@@ -1185,9 +1773,13 @@ void RadioLibInterface::rearmReceive()
     if (rxRestartPending) {
         rxRestartPending = false;
         cadHandedToRx = false;
-        startReceive(); // through standby, which puts the RX buffer pointer back; resuming would keep the slip
+        if (!restorePendingPath())
+            startReceive(); // through standby, which puts the RX buffer pointer back; resuming would keep the slip
         return;
     }
+    // The handoff's frame is in, or it ended without one
+    if (!cadHandedToRx && !cadHandoffRxStart && restorePendingPath())
+        return;
     // The flag is spent here, so every later call takes the full path - including RX_DONE after a
     // handoff, whose bounded RX has already dropped the chip to standby.
     if (!cadHandedToRx) {
@@ -1199,7 +1791,7 @@ void RadioLibInterface::rearmReceive()
     // Same order the drivers' own startReceive() uses: mark receiving BEFORE arming, or an ISR that
     // fires in between reaches handleReceiveInterrupt() while isReceiving is still false and is dropped.
     RadioLibInterface::startReceive();
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     // The line is not known-low here, and the ISR is rising-edge: catch an RX_DONE that beat the arm.
     checkRxDoneIrqFlag();
 }
@@ -1214,14 +1806,15 @@ void RadioLibInterface::checkCadHandoffTimeout()
 {
     // Backstop to the chip's own cadTimeout, which is the primary bound. Doubled so the hardware always
     // expires first; this only catches an RX whose timer stopped on a header that never completed.
-    const uint32_t maxPacketTimeMsec = getPacketTime(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader));
+    const uint32_t maxPacketTimeMsec = receiveMaxPacketTimeMsec(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader));
     if (cadHandoffRxStart && Throttle::hasElapsed(cadHandoffRxStart, 2 * maxPacketTimeMsec)) {
         LOG_WARN("CAD>RX timeout");
         cadHandoffRxStart = 0;
         // Reached from the main loop, which holds no sequence of its own: a readout landing inside this
         // re-arm would clear the flags it sets up, exactly as it would on the radio thread's paths.
         RadioSequence seq(this);
-        startReceive();
+        if (!restorePendingPath())
+            startReceive();
     }
 }
 
@@ -1256,7 +1849,7 @@ void RadioLibInterface::checkStaleRxFlags()
         return;
     }
 
-    const uint32_t maxPacketTimeMsec = getPacketTime(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader));
+    const uint32_t maxPacketTimeMsec = receiveMaxPacketTimeMsec(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader));
     switch (staleRxFlagAction(validSeen, errSeen, headerErrWedgesRx(), Time::getMillis() - rxFlagsSeenMs, maxPacketTimeMsec)) {
     case StaleRxFlagAction::Keep:
         break;
@@ -1292,14 +1885,26 @@ void RadioLibInterface::checkStaleRxFlags()
 
 void RadioLibInterface::periodicRadioMaintenance()
 {
+    if (peerHoldsAir())
+        return; // in standby on purpose, for the length of one packet
+    if ((disabled || rxPaused) && radioIndex != 0)
+        return; // given up or not needed, and upkeep would start it again. Radio 0 goes on: this is what reboots a deaf node.
     // Every startReceive() call site is event-driven (RX/TX ISR, the CAD-busy branch, reconfigure), and a
     // radio left with RX off can no longer raise an RX interrupt - on a node with nothing to transmit
     // nothing would ever re-arm it. This periodic tick is that retry; maybeRecoverChipStateLoss() throttles.
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (radioIndex != 0 && isReceiving && !cadHandoffRxStart)
+        (void)chipLostItsModem();
+#endif
     if (rxOffline) {
         LOG_WARN("Radio RX offline, retrying");
         RadioSequence seq(this); // a re-init and the arm that follows it are one sequence
-        if (maybeRecoverChipStateLoss())
+        if (maybeRecoverChipStateLoss() && !recoveryArmedReceive())
             startReceive();
+#if MESHTASTIC_MAX_RADIOS > 1
+        if (rxOffline && radioIndex != 0)
+            loseSetup(); // still not listening, so its path must not count as heard
+#endif
         return; // a chip just re-inited (or still dead) has no use for an AGC reset this tick
     }
     // resetAGC() ends in startReceive(), whose standby would run a queued packet's TX delay, start it and cut it off.
@@ -1322,10 +1927,16 @@ void RadioLibInterface::periodicRadioMaintenance()
         const uint32_t now = millis();
         lastAgcResetMs = now ? now : 1;
     }
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (rxOffline && radioIndex != 0)
+        loseSetup(); // it died in the reset, and its path must not count as heard until the next tick
+#endif
 }
 
 bool RadioLibInterface::maybeRecoverChipStateLoss()
 {
+    if (chipRecoveryActive)
+        return false;
     // One attempt per window: the transient resets this recovers from need a single re-init, and a
     // chip that stays dead must not stall the TX/RX paths with a begin() attempt on every call
     if (lastChipRecoveryMs && Throttle::isWithinTimespanMs(lastChipRecoveryMs, 30 * 1000UL)) {
@@ -1336,6 +1947,11 @@ bool RadioLibInterface::maybeRecoverChipStateLoss()
     // The ladder counts re-arms, not re-inits: only RadioLibInterface::startReceive() clears the count, and
     // only once the chip really accepted RX. Judging the previous attempt here - a throttle window later,
     // after its retry - is what stops a begin() that succeeded while leaving RX dead from crediting itself.
+    if (radioIndex != 0 && chipRecoveryFailures >= MAX_RADIO1_RECOVERY_FAILURES) {
+        LOG_ERROR("Radio %u still deaf after %u re-inits, giving up on it", (unsigned)radioIndex, chipRecoveryFailures);
+        disabled = true; // the node still has radio 0
+        return false;
+    }
     if (chipRecoveryFailures >= MAX_CHIP_RECOVERY_FAILURES && rebootAtMsec == 0) {
         // Attempts are a throttle window apart, so this is minutes of a provably deaf chip. begin() alone
         // clearly isn't reviving it; reboot to re-run init(), which redoes the power-on sequence it skips.
@@ -1348,7 +1964,19 @@ bool RadioLibInterface::maybeRecoverChipStateLoss()
     RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
     LOG_ERROR("Radio chip state lost mid-operation, re-init");
     RadioSequence seq(this); // begin() and the chip setup behind it must not be split by a readout
+#if MESHTASTIC_MAX_RADIOS > 1
+    const PathRef home = setupLost ? radioPathService.homePath(radioIndex) : PathRef{};
+    if (home.valid())
+        radioPathService.noteReceivePlacedPaths(&home, 1, radioIndex); // first, as an LR2021 reports its whole set over this
+#endif
+    chipRecoveryActive = true;
     bool recovered = recoverChipStateLoss();
+    chipRecoveryActive = false;
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (setupLost && !recovered)
+        loseSetup();
+    setupLost = setupLost && !recovered;
+#endif
     LOG_INFO("Radio re-init %s", recovered ? "succeeded" : "failed");
     return recovered;
 }
@@ -1475,7 +2103,8 @@ void RadioLibInterface::rxReadoutTaskMain(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (self->rxRearmFromTaskPending) {
             self->rxRearmFromTaskPending = false;
-            self->rearmReceiveFromTask();
+            if (!self->rxPaused && !self->setupLost)
+                self->rearmReceiveFromTask();
         }
         self->readOutFromTask();
     }
@@ -1501,6 +2130,8 @@ void RadioLibInterface::readOutFromTask()
     // Never between the RadioLib calls of a sequence on the radio thread: readData() below clears the chip's IRQ
     // flags, and on SX128x drops it to standby, either of which would break a scan, arm or transmit in flight.
     RadioSequence seq(this);
+    if (rxPaused || setupLost)
+        return;
     if (iface->checkIrq(RADIOLIB_IRQ_RX_DONE) != 1) {
         // A CAD handoff's RX that ends without a frame (TIMEOUT, or CRC_ERR / HEADER_ERR on a damaged header) can leave the
         // chip in standby. The radio thread clears the flags and re-arms; cleared here instead, the handoff stays open,
@@ -1533,6 +2164,17 @@ void RadioLibInterface::readOutFromTask()
     }
     CapturedFrame &f = rxRing[head];
     const bool fifoShort = !rxFifoHoldsFrame(len); // before readData(), which empties the FIFO
+    // Before readData(), which clears the chip for the next frame: the detector it reports is then that frame's
+    f.info.rx = RxContext{};
+    if (!radioPathService.singlePath()) {
+        RxStatus status;
+        status.detectorValid = readRxDetector(status.detector);
+        f.info.rx = RadioPathHooks::captureRx(*this, status);
+        if (rxContextIsValid(f.info.rx) && !RadioPathHooks::retainPath(f.info.rx.path)) {
+            f.info.rx.path = PathRef{};                    // path retired between reception and readout
+            f.info.rx.flags &= (uint8_t)~RX_CONTEXT_VALID; // keep the physical marker for unknown attribution
+        }
+    }
     f.info.state = iface->readData(f.data, len);
     if (readDataLeftIrqFlags(f.info.state)) {
         // This read came back before RadioLib's own clear, so RX_DONE is still latched for a frame nobody will ever
@@ -1559,22 +2201,27 @@ void RadioLibInterface::readOutFromTask()
 
 bool RadioLibInterface::takeCapturedFrame(CapturedRxInfo &info)
 {
+    // Serialise consumption with readOutFromTask() and dropPathWork() through the recursive radio sequence.
+    RadioSequence seq(this);
     // The task's counters, logged from this thread whenever a frame was lost
-    static uint32_t loggedDropped = 0, loggedBadLength = 0;
-    if (rxReadoutDropped != loggedDropped || rxReadoutBadLength != loggedBadLength) {
-        loggedDropped = rxReadoutDropped;
-        loggedBadLength = rxReadoutBadLength;
+    if (rxReadoutDropped != rxLoggedDropped || rxReadoutBadLength != rxLoggedBadLength) {
+        rxLoggedDropped = rxReadoutDropped;
+        rxLoggedBadLength = rxReadoutBadLength;
         LOG_WARN("RX readout task: %u frames read, %u dropped (ring full), %u bad length", (unsigned)rxReadoutFrames,
-                 (unsigned)loggedDropped, (unsigned)loggedBadLength);
+                 (unsigned)rxLoggedDropped, (unsigned)rxLoggedBadLength);
     }
     if (rxRingTail == rxRingHead)
         return false;
     __asm__ __volatile__("" ::: "memory"); // read the entry only after seeing the head that published it
-    const CapturedFrame &f = rxRing[rxRingTail];
+    const uint8_t tail = rxRingTail;
+    const CapturedFrame &f = rxRing[tail];
     info = f.info;
     memcpy(&radioBuffer, f.data, info.len);
+    // Ownership of info.rx moves to the caller: clear the slot before advancing the tail so a drained
+    // consumer slot can never be released a second time.
+    rxRing[tail].info = CapturedRxInfo{};
     __asm__ __volatile__("" ::: "memory"); // and free its slot only after reading it
-    rxRingTail = (uint8_t)((rxRingTail + 1) % rxRingSize);
+    rxRingTail = (uint8_t)((tail + 1) % rxRingSize);
     return true;
 }
 
@@ -1590,13 +2237,145 @@ unsigned RadioLibInterface::deliverCapturedFrames()
 }
 #endif
 
-void RadioLibInterface::checkTxDoneIrqFlag()
+bool RadioLibInterface::checkTxDoneIrqFlag()
 {
-    if (iface->checkIrq(RADIOLIB_IRQ_TX_DONE)) {
-        LOG_WARN("caught missed TX_DONE");
-        notify(ISR_TX, true);
-    }
+    if (!iface->checkIrq(RADIOLIB_IRQ_TX_DONE))
+        return false;
+    LOG_WARN("caught missed TX_DONE");
+    notify(ISR_TX, true);
+    return true;
 }
+
+uint32_t RadioLibInterface::scanLimitMsec() const
+{
+    return 50 + (uint32_t)(40.0f * (float)(1UL << sf) / bw); // no scan is longer than 16 symbols
+}
+
+bool RadioLibInterface::waitForScanIrq()
+{
+    const uint32_t limitMs = scanLimitMsec();
+    const uint32_t start = Time::getMillis();
+    while (!module.hal->digitalRead(module.getIrq())) {
+        if (Throttle::hasElapsed(start, limitMs)) {
+            LOG_ERROR("Radio %u: no interrupt from the channel scan, check its IRQ pin", (unsigned)radioIndex);
+            return false;
+        }
+        module.hal->yield();
+    }
+    return true;
+}
+
+int16_t RadioLibInterface::scanChannelBounded(const ChannelScanConfig_t &cfg)
+{
+    const int16_t state = iface->startChannelScan(cfg);
+    if (state != RADIOLIB_ERR_NONE)
+        return state;
+    const uint32_t start = Time::getMillis();
+    (void)waitForScanIrq();
+    int16_t result = iface->getChannelScanResult();
+    // An IRQ line that is stuck high ends the wait above at once, and a scan that hasn't ended would pass for a free channel
+    while (result == RADIOLIB_ERR_UNKNOWN && !Throttle::hasElapsed(start, scanLimitMsec())) {
+        module.hal->yield();
+        result = iface->getChannelScanResult();
+    }
+    return result;
+}
+
+void RadioLibInterface::standbyFailed()
+{
+    assert(radioIndex != 0);
+    LOG_ERROR("Radio %u does not answer", (unsigned)radioIndex);
+    rxOffline = true;
+}
+
+#if MESHTASTIC_MAX_RADIOS > 1
+bool RadioLibInterface::chipAnswers()
+{
+    RadioSequence seq(this);
+    if (!isrEverArmed)
+        module.init();                                   // its pins are not set up yet
+    const bool started = module.spiConfig.parseStatusCb; // RadioLib can talk to it. On an LR chip that is so before begin().
+    if (started && iface->standby() == RADIOLIB_ERR_NONE)
+        return true;
+
+    // The start of RadioLib's begin(), without its patience: reset, wait for BUSY, and see whether anything is there
+    RadioLibHal *const hal = module.hal;
+    module.init();
+    if (module.getRst() != RADIOLIB_NC) {
+        hal->pinMode(module.getRst(), hal->GpioModeOutput);
+        hal->digitalWrite(module.getRst(), hal->GpioLevelLow);
+        hal->delay(10);
+        hal->digitalWrite(module.getRst(), hal->GpioLevelHigh);
+        hal->delay(10);
+    }
+    if (module.getGpio() != RADIOLIB_NC) {
+        hal->pinMode(module.getGpio(), hal->GpioModeInput);
+        const uint32_t start = Time::getMillis();
+        while (hal->digitalRead(module.getGpio())) { // an LR11x0 takes about 300 ms to start
+            if (Throttle::hasElapsed(start, 900)) {
+                LOG_WARN("Radio %u: BUSY stays high after a reset", (unsigned)radioIndex);
+                return false;
+            }
+            hal->yield();
+        }
+    }
+    if (started) {
+        for (int i = 0; i < 5; i++) { // an SX126x can refuse its first commands
+            if (iface->standby() == RADIOLIB_ERR_NONE)
+                return true;
+            hal->delay(10);
+        }
+        return false;
+    }
+    // GetStatus on an SX12xx, and nothing any of the others knows. Each answers with its status, and a bus with nothing on it
+    // reads all zeros or all ones.
+    uint8_t out[4] = {RADIOLIB_SX126X_CMD_GET_STATUS}, in[4] = {};
+    hal->spiBeginTransaction();
+    hal->digitalWrite(csPin, hal->GpioLevelLow);
+    hal->spiTransfer(out, sizeof(out), in);
+    hal->digitalWrite(csPin, hal->GpioLevelHigh);
+    hal->spiEndTransaction();
+    for (uint8_t b : in)
+        if (b != 0x00 && b != 0xFF)
+            return true;
+    return false;
+}
+
+bool RadioLibInterface::retriesListening()
+{
+    if (radioIndex == 0)
+        return false;
+    loseSetup();
+    return true;
+}
+
+void RadioLibInterface::loseSetup()
+{
+    isReceiving = false;
+    rxOffline = setupLost = true;
+    radioPathService.noteReceivePlacedPaths(nullptr, 0, radioIndex); // nobody hears its paths now
+}
+
+bool RadioLibInterface::readyToListen()
+{
+    if (!setupLost || chipRecoveryActive || maybeRecoverChipStateLoss())
+        return true;
+    rxOffline = true;
+    return false;
+}
+
+bool RadioLibInterface::chipLostItsModem()
+{
+    RadioSequence seq(this);
+    ModemType_t modem = RADIOLIB_MODEM_NONE;
+    const int16_t res = iface->getModem(&modem);
+    if (res == RADIOLIB_ERR_UNSUPPORTED || (res == RADIOLIB_ERR_NONE && modem == RADIOLIB_MODEM_LORA))
+        return false;
+    LOG_WARN("Radio %u lost its settings", (unsigned)radioIndex);
+    loseSetup();
+    return true;
+}
+#endif
 
 void RadioLibInterface::configHardwareForSend()
 {
@@ -1612,6 +2391,9 @@ int16_t RadioLibInterface::launchTransmit(size_t numbytes)
     if (res == RADIOLIB_ERR_NONE && module.spiConfig.checkStatusCb)
         res = module.spiConfig.checkStatusCb(&module);
 #endif
+    // This may be the chip refusing the coding rate set just before, which that call can't see
+    if (res != RADIOLIB_ERR_NONE)
+        longInterleavingOn = false;
     return res;
 }
 
@@ -1645,17 +2427,62 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
              channel scan and actual transmit as low as possible to avoid collisions. */
     if (disabled || !config.lora.tx_enabled) {
         LOG_WARN("Drop Tx packet: LoRa Tx disabled");
-        // Never reaches completeSending(), so any per-packet radio state has to be released here.
-        RadioTxHooks::packetReleased(this, txp);
-        packetPool.release(txp);
+        RadioPathHooks::finishTx(*this, *txp, TxOutcome::Dropped);
         // We got here through isChannelActive(), which left the chip in standby for a transmit that is
         // no longer happening. Without this the node stays deaf until something else re-arms it.
-        startReceive();
+        if (!disabled)
+            startReceive();
         return false;
     } else {
+        PacketContext ctx;
+        const PacketContextLookup lookup = packetPool.lookupPacketContext(txp, ctx);
+        if (lookup == PacketContextLookup::NotPool) {
+            LOG_ERROR("Drop Tx: non-pool packet");
+            RadioPathHooks::finishTx(*this, *txp, TxOutcome::Dropped);
+            if (!disabled)
+                startReceive();
+            return false;
+        }
+        const bool hasCtx = lookup == PacketContextLookup::Present && ctx.path.valid();
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+        // Target-aware launch gate: only multi-path or a bound beacon target checks it.
+        if (!config.lora.override_duty_cycle && airTime && radioPathService.usesTargetPathDutyLimit(*txp)) {
+            const float duty = RadioPathHooks::txDutyCycleLimit(*this, *txp);
+            const uint32_t prospectiveMsec = getPacketTime(txp, false);
+            if (duty < 100 && !Router::airUtilAllowsTx(airTime->utilizationTXPercent(), duty, prospectiveMsec)) {
+                LOG_WARN("Drop Tx 0x%08x: duty cycle exceeded for path", txp->id);
+                RadioPathHooks::finishTx(*this, *txp, TxOutcome::Dropped);
+                if (!disabled)
+                    startReceive();
+                setTransmitDelay(); // dropped front is gone; arm the next queued packet
+                return false;
+            }
+        }
+#endif
+#if MESHTASTIC_MAX_RADIOS > 1
+        const bool canLaunch = (radioIndex == 0 || !chipLostItsModem()) && beginCoordinatedTransmit();
+#else
+        const bool canLaunch = beginCoordinatedTransmit();
+#endif
+        if (!canLaunch) {
+            // The peer is in the middle of a frame, or this chip needs a re-init first. Same exit as a busy scan.
+            RadioPathHooks::finishTx(*this, *txp, TxOutcome::Deferred);
+            txQueue.requeueReserved(txp);
+            if (!disabled)
+                startReceive();
+            setTransmitDelay();
+            return false;
+        }
         configHardwareForSend(); // must be after setStandby
 
+        if (hasCtx) {
+            if (ctx.wireHashOverride >= 0)
+                txp->channel = (uint8_t)ctx.wireHashOverride;
+            if (ctx.hopOverride != 0xff)
+                txp->hop_start = ctx.hopOverride;
+        }
         size_t numbytes = beginSending(txp);
+        txCapturedAirtimeMsec = getPacketTime(txp, false);
 
         int res = launchTransmit(numbytes);
         if (res != RADIOLIB_ERR_NONE) {
@@ -1665,11 +2492,12 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
             // This send failed, but make sure to 'complete' it properly
             completeSending();
             powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn); // Transmitter off now
-            startReceive(); // Restart receive mode (because startTransmit failed to put us in xmit mode)
+            if (!disabled)
+                startReceive(); // Restart receive mode (because startTransmit failed to put us in xmit mode)
         } else {
             // Must be done AFTER, starting transmit, because startTransmit clears (possibly stale) interrupt pending register
             // bits
-            enableInterrupt(isrTxLevel0);
+            enableInterrupt(isrTxCallback());
             // unset-sentinel-ok: busyTx/sendingPacket is the armed flag, so 0 is a legal stamp
             lastTxStart = Time::getMillis();
             printPacket("Started Tx", txp);
@@ -1681,3 +2509,11 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
         return res == RADIOLIB_ERR_NONE;
     }
 }
+
+#ifdef PIO_UNIT_TESTING
+void RadioLibInterface::clearTxQueueForTest()
+{
+    while (meshtastic_MeshPacket *p = txQueue.dequeue())
+        packetPool.release(p);
+}
+#endif

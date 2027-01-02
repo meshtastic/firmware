@@ -4,6 +4,7 @@
 
 #include "MeshTypes.h" // include BEFORE TestUtil.h
 #include "TestUtil.h"
+#include "support/PoolPacketTest.h"
 #include <unity.h>
 
 // The whole feature is compiled out when PKI is excluded.
@@ -166,7 +167,7 @@ void test_admin_key_slot0_decrypts_and_persists(void)
     TEST_ASSERT_NULL_MESSAGE(mockNodeDB->getMeshNode(ADMIN_NODE), "precondition: sender is unknown to us");
 
     meshtastic_MeshPacket p = makePkiPacket(ADMIN_NODE, meshtastic_PortNum_PRIVATE_APP, 16, adminPriv);
-    TEST_ASSERT_EQUAL(DECODE_SUCCESS, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL(DECODE_SUCCESS, testPerhapsDecode(&p));
 
     assertDecodedAndLearned(&p, adminPub);
 }
@@ -177,7 +178,7 @@ void test_admin_key_slot2_only_decrypts(void)
     setAdminKey(2, adminPub); // slots 0 and 1 left empty
 
     meshtastic_MeshPacket p = makePkiPacket(ADMIN_NODE, meshtastic_PortNum_PRIVATE_APP, 16, adminPriv);
-    TEST_ASSERT_EQUAL(DECODE_SUCCESS, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL(DECODE_SUCCESS, testPerhapsDecode(&p));
 
     assertDecodedAndLearned(&p, adminPub);
 }
@@ -188,7 +189,7 @@ void test_no_admin_key_unknown_sender_not_decoded(void)
     // config (incl. admin_key) is zeroed by setUp(); ADMIN_NODE is absent from NodeDB.
     meshtastic_MeshPacket p = makePkiPacket(ADMIN_NODE, meshtastic_PortNum_PRIVATE_APP, 16, adminPriv);
 
-    TEST_ASSERT_NOT_EQUAL(DECODE_SUCCESS, perhapsDecode(&p));
+    TEST_ASSERT_NOT_EQUAL(DECODE_SUCCESS, testPerhapsDecode(&p));
     TEST_ASSERT_NOT_EQUAL(meshtastic_MeshPacket_decoded_tag, p.which_payload_variant);
     TEST_ASSERT_NULL_MESSAGE(mockNodeDB->getMeshNode(ADMIN_NODE), "must not learn a key when nothing decrypted");
 }
@@ -203,7 +204,7 @@ void test_wrong_admin_key_does_not_decode(void)
 
     meshtastic_MeshPacket p = makePkiPacket(ADMIN_NODE, meshtastic_PortNum_PRIVATE_APP, 16, adminPriv);
 
-    TEST_ASSERT_NOT_EQUAL(DECODE_SUCCESS, perhapsDecode(&p));
+    TEST_ASSERT_NOT_EQUAL(DECODE_SUCCESS, testPerhapsDecode(&p));
     TEST_ASSERT_NOT_EQUAL(meshtastic_MeshPacket_decoded_tag, p.which_payload_variant);
     TEST_ASSERT_NULL(mockNodeDB->getMeshNode(ADMIN_NODE));
 }
@@ -224,18 +225,18 @@ void test_admin_key_fallback_is_rate_limited(void)
     // Drain the burst with undecryptable packets, as a flooding attacker would.
     for (int i = 0; i < 8; i++) {
         meshtastic_MeshPacket junk = makePkiPacket(ADMIN_NODE, meshtastic_PortNum_PRIVATE_APP, 16, adminPriv);
-        TEST_ASSERT_NOT_EQUAL(DECODE_SUCCESS, perhapsDecode(&junk));
+        TEST_ASSERT_NOT_EQUAL(DECODE_SUCCESS, testPerhapsDecode(&junk));
     }
 
     // Budget exhausted: the fallback is skipped, so even a correct admin key does not decrypt.
     setAdminKey(0, adminPub);
     meshtastic_MeshPacket blocked = makePkiPacket(ADMIN_NODE, meshtastic_PortNum_PRIVATE_APP, 16, adminPriv);
-    TEST_ASSERT_NOT_EQUAL_MESSAGE(DECODE_SUCCESS, perhapsDecode(&blocked), "fallback should be budget-limited");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(DECODE_SUCCESS, testPerhapsDecode(&blocked), "fallback should be budget-limited");
 
     // The budget refills, so the throttle is not a permanent lockout.
     Time::advanceTestMillis(600);
     meshtastic_MeshPacket allowed = makePkiPacket(ADMIN_NODE, meshtastic_PortNum_PRIVATE_APP, 16, adminPriv);
-    TEST_ASSERT_EQUAL_MESSAGE(DECODE_SUCCESS, perhapsDecode(&allowed), "budget should refill over time");
+    TEST_ASSERT_EQUAL_MESSAGE(DECODE_SUCCESS, testPerhapsDecode(&allowed), "budget should refill over time");
     assertDecodedAndLearned(&allowed, adminPub);
 }
 
@@ -253,12 +254,12 @@ void test_pending_key_decrypts_only_key_verification(void)
 
     // A DM on any other port must not decode, even though the pending key would decrypt it.
     meshtastic_MeshPacket spoofed = makePkiPacket(PEER, meshtastic_PortNum_TEXT_MESSAGE_APP, 16, peerPriv);
-    TEST_ASSERT_NOT_EQUAL_MESSAGE(DECODE_SUCCESS, perhapsDecode(&spoofed), "pending key must not decrypt a text DM");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(DECODE_SUCCESS, testPerhapsDecode(&spoofed), "pending key must not decrypt a text DM");
     TEST_ASSERT_FALSE_MESSAGE(spoofed.pki_encrypted, "spoofed DM must not be marked PKI-authenticated");
 
     // The key-verification exchange itself still works, so bootstrapping is unaffected.
     meshtastic_MeshPacket handshake = makePkiPacket(PEER, meshtastic_PortNum_KEY_VERIFICATION_APP, 16, peerPriv);
-    TEST_ASSERT_EQUAL_MESSAGE(DECODE_SUCCESS, perhapsDecode(&handshake), "key verification must still decrypt");
+    TEST_ASSERT_EQUAL_MESSAGE(DECODE_SUCCESS, testPerhapsDecode(&handshake), "key verification must still decrypt");
     TEST_ASSERT_TRUE(handshake.pki_encrypted);
 
     // A pending key is never persisted, so the peer stays unknown until verification commits it.

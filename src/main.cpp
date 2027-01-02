@@ -1566,7 +1566,9 @@ void loop()
         static uint32_t lastRadioMissedIrqPoll;
         if (!Throttle::isWithinTimespanMs(lastRadioMissedIrqPoll, 1000)) {
             lastRadioMissedIrqPoll = millis();
-            RadioLibInterface::instance->pollMissedIrqs();
+            for (uint8_t i = 0; i < MESHTASTIC_MAX_RADIOS; i++)
+                if (RadioLibInterface *radio = RadioLibInterface::getInstance(i))
+                    radio->pollMissedIrqs();
         }
 
         // Periodic radio upkeep - re-arms RX if it was left off, else an AGC reset when one is due (stuck-gain prevention)
@@ -1574,8 +1576,11 @@ void loop()
         if (!Throttle::isWithinTimespanMs(lastAgcReset, AGC_RESET_INTERVAL_MS)) {
             lastAgcReset = millis();
             // Sample before resetAGC(): recalibrating the frontend biases an RSSI read taken right after it.
-            RadioLibInterface::instance->updateNoiseFloor();
-            RadioLibInterface::instance->periodicRadioMaintenance();
+            for (uint8_t i = 0; i < MESHTASTIC_MAX_RADIOS; i++)
+                if (RadioLibInterface *radio = RadioLibInterface::getInstance(i)) {
+                    radio->updateNoiseFloor();
+                    radio->periodicRadioMaintenance();
+                }
         }
     }
 

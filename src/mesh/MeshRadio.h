@@ -32,12 +32,18 @@ struct RegionProfile {
     int8_t telemetryThrottle; // throttle for telemetry - future expansion
 };
 
+struct RegionInfo;
+struct RadioPath;
+
 /**
- * Get the effective duty cycle for the current region based on device role.
+ * Get the effective duty cycle for the current or supplied region based on device role.
  * For EU_866, returns 10% for fixed devices (ROUTER, ROUTER_LATE) and 2.5% for mobile devices.
  * For other regions, returns the standard duty cycle.
  */
 extern float getEffectiveDutyCycle();
+extern float getEffectiveDutyCycle(const RegionInfo *region);
+// Strictest of the committed region and a packet's target path region.
+extern float getEffectiveDutyCycle(const RadioPath *path);
 
 // True if `preset` appears in at least one region's preset list, i.e. it is a real preset
 // some region offers rather than a fabricated or long-retired enum value. Defined in
@@ -149,7 +155,8 @@ static inline float clampBandwidthKHz(float bwKHz)
     return bwKHz;
 }
 
-static inline float bwCodeToKHz(uint16_t bwCode)
+// Not static: one copy for the whole image, not one per file
+inline float bwCodeToKHz(uint16_t bwCode)
 {
     if (bwCode == 8)
         return 7.8f;
@@ -176,7 +183,7 @@ static inline float bwCodeToKHz(uint16_t bwCode)
     return (float)bwCode;
 }
 
-static inline uint16_t bwKHzToCode(float bwKHz)
+inline uint16_t bwKHzToCode(float bwKHz)
 {
     if (bwKHz > 7.7f && bwKHz < 7.9f)
         return 8;
@@ -213,8 +220,8 @@ static inline uint16_t clampBandwidthCode(uint16_t bwCode)
     return bwCode;
 }
 
-static inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, float &bwKHz, uint8_t &sf,
-                                       uint8_t &cr)
+inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora, float &bwKHz, uint8_t &sf,
+                                uint8_t &cr)
 {
     switch (preset) {
     case PRESET(SHORT_TURBO):
@@ -300,7 +307,7 @@ static inline void modemPresetToParams(meshtastic_Config_LoRaConfig_ModemPreset 
     }
 }
 
-static inline float modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora)
+inline float modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset preset, bool wideLora)
 {
     float bwKHz = 0;
     uint8_t sf = 0;

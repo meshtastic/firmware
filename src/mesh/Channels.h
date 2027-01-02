@@ -2,6 +2,7 @@
 
 #include "CryptoEngine.h"
 #include "NodeDB.h"
+#include "RadioPath.h"
 #include "mesh-pb-constants.h"
 #include <Arduino.h>
 
@@ -33,7 +34,11 @@ class Channels
     int16_t hashes[MAX_NUM_CHANNELS] = {};
 
   public:
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     Channels() {}
+#else
+    Channels();
+#endif
 
     /// Well known channel names
     static const char *adminChannel, *gpioChannel, *serialChannel, *mqttChannel;
@@ -87,6 +92,37 @@ class Channels
      */
     bool decryptForHash(ChannelIndex chIndex, ChannelHash channelHash);
 
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    uint8_t pathMaskFor(ChannelIndex) { return 1; }
+    bool channelOnPath(ChannelIndex, const PathRef &) { return true; }
+    bool channelReceivesOnPath(ChannelIndex, const PathRef &) { return true; }
+    int16_t receiveHashForPath(ChannelIndex, const PathRef &) { return -1; }
+    int16_t hashForPath(ChannelIndex, const PathRef &) { return -1; }
+    const char *getNameForPath(ChannelIndex chIndex, const PathRef &) { return getName(chIndex); }
+    bool decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, const PathRef &)
+    {
+        return decryptForHash(chIndex, channelHash);
+    }
+    void applyPathTable(const RadioPath *, uint8_t, const uint8_t *, uint32_t) {}
+    void clearPathTable() {}
+#else
+    // Path-aware membership and hash lookup: nonmembers and stale references return -1/false.
+    uint8_t pathMaskFor(ChannelIndex chIndex);
+    bool channelOnPath(ChannelIndex chIndex, const PathRef &pathRef);
+    /// Members, plus private path 0 channels on any path we listen on. Only members may send there.
+    bool channelReceivesOnPath(ChannelIndex chIndex, const PathRef &pathRef);
+    /// Wire hash of a channel that receives on the path, else -1.
+    int16_t receiveHashForPath(ChannelIndex chIndex, const PathRef &pathRef);
+    int16_t hashForPath(ChannelIndex chIndex, const PathRef &pathRef);
+    const char *getNameForPath(ChannelIndex chIndex, const PathRef &pathRef);
+    bool decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, const PathRef &pathRef);
+
+    // Replace RAM-only membership masks and the per-path hash cache after a path table commit.
+    /// Returns true if any channel's membership or hash on a path is not what it was.
+    bool applyPathTable(const RadioPath *paths, uint8_t pathCount, const uint8_t *masks, uint32_t revision);
+    void clearPathTable();
+#endif
+
     /** Given a channel index setup crypto for encoding that channel (or the primary channel if that channel is unsecured)
      *
      * This method is called before encoding outbound packets
@@ -97,6 +133,17 @@ class Channels
 
     // Returns true if the channel has the default name and PSK
     bool isDefaultChannel(ChannelIndex chIndex);
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    /// Fill path from the automatic sideband path this channel belongs to, if any.
+    bool sidebandPathForChannel(ChannelIndex chIndex, RadioPath &path);
+    /// Create, rename or remove firmware-made default sideband channels for the given presets.
+    bool syncDefaultSidebandChannels(const AutoSidebandPreset *presets, uint8_t count);
+    /// Consume the flag set by initDefaults() for once-per-fresh-start default channels.
+    bool takeFreshDefaultsPending();
+    /// A channel as a client wrote it. If it changes one the firmware made, it is the user's from now on.
+    meshtastic_Channel claimedByUser(const meshtastic_Channel &c);
+#endif
 
     // Returns true if this channel's effective key is publicly decryptable (open or well-known/default PSK).
     bool usesPublicKey(ChannelIndex chIndex);
@@ -140,6 +187,21 @@ class Channels
     CryptoKey getKey(ChannelIndex chIndex);
 
   private:
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    uint8_t pathMask[MAX_NUM_CHANNELS] = {};
+    int16_t pathHashCache[MAX_NUM_CHANNELS][MAX_RADIO_PATHS] = {};
+    uint32_t pathHashRevision = 0;
+    bool pathHashReady = false;
+#endif
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool freshDefaultsPending = false;
+#endif
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+
+    const char *nameOnPath(ChannelIndex chIndex, const RadioPath &path);
+    int16_t computePathHash(ChannelIndex chIndex, const RadioPath &path);
+#endif
+
     /** Given a channel index, change to use the crypto key specified by that index
      *
      * @eturn the (0 to 255) hash for that channel - if no suitable channel could be found, return -1

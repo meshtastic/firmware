@@ -5,6 +5,9 @@
 #include "DisplayFormatters.h"
 #include "NodeDB.h"
 #include "RadioInterface.h"
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+#include "RadioPathService.h"
+#endif
 #include "configuration.h"
 
 #include <assert.h>
@@ -14,6 +17,13 @@
 #endif
 
 Channels channels;
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+Channels::Channels()
+{
+    clearPathTable();
+}
+#endif
 
 const char *Channels::adminChannel = "admin";
 const char *Channels::gpioChannel = "gpio";
@@ -60,6 +70,148 @@ int16_t Channels::hashFor(ChannelIndex channelNum, const char *name)
         return h;
     }
 }
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+const char *Channels::nameOnPath(ChannelIndex chIndex, const RadioPath &path)
+{
+    const meshtastic_Channel &ch = getByIndex(chIndex);
+    if (ch.settings.name[0])
+        return ch.settings.name;
+    return DisplayFormatters::getModemPresetDisplayName(path.preset, false, path.usePreset);
+}
+
+int16_t Channels::computePathHash(ChannelIndex chIndex, const RadioPath &path)
+{
+    const CryptoKey k = getKey(chIndex);
+    if (k.length < 0)
+        return -1;
+    const char *name = nameOnPath(chIndex, path);
+    uint8_t h = xorHash((const uint8_t *)name, strlen(name)) ^ xorHash(k.bytes, k.length);
+    const meshtastic_Channel &ch = getByIndex(chIndex);
+    if (ch.has_settings && ch.settings.use_aead)
+        h ^= 0xAE;
+    return h;
+}
+
+uint8_t Channels::pathMaskFor(ChannelIndex chIndex)
+{
+    if (chIndex >= getNumChannels() || chIndex >= MAX_NUM_CHANNELS)
+        return 0;
+    const meshtastic_Channel &ch = getByIndex(chIndex);
+    if (!ch.has_settings || ch.role == meshtastic_Channel_Role_DISABLED)
+        return 0;
+    return pathMask[chIndex] ? pathMask[chIndex] : 1u; // no mask means path 0 only
+}
+
+bool Channels::channelOnPath(ChannelIndex chIndex, const PathRef &pathRef)
+{
+    if (!pathRef.valid() || pathRef.id >= MAX_RADIO_PATHS || !radioPathService.isLive(pathRef))
+        return false;
+    const uint8_t mask = pathMaskFor(chIndex);
+    return mask && (mask & (uint8_t)(1u << pathRef.id)) != 0;
+}
+
+bool Channels::channelReceivesOnPath(ChannelIndex chIndex, const PathRef &pathRef)
+{
+    if (channelOnPath(chIndex, pathRef))
+        return true;
+    // Public channels keep to their own paths: there the sideband's own channel stands for them
+    return (pathMaskFor(chIndex) & 1u) && radioPathService.isLive(pathRef) && radioPathService.pathReceives(pathRef) &&
+           !usesPublicKey(chIndex);
+}
+
+int16_t Channels::receiveHashForPath(ChannelIndex chIndex, const PathRef &pathRef)
+{
+    if (channelOnPath(chIndex, pathRef))
+        return hashForPath(chIndex, pathRef);
+    RadioPath path;
+    if (!channelReceivesOnPath(chIndex, pathRef) || !radioPathService.resolve(pathRef, path))
+        return -1;
+    return computePathHash(chIndex, path);
+}
+
+int16_t Channels::hashForPath(ChannelIndex chIndex, const PathRef &pathRef)
+{
+    RadioPath path;
+    if (!radioPathService.resolve(pathRef, path) || !channelOnPath(chIndex, pathRef))
+        return -1;
+    if (pathHashReady && pathHashRevision == radioPathService.channelRevision() && pathRef.id < MAX_RADIO_PATHS)
+        return pathHashCache[chIndex][pathRef.id];
+    return computePathHash(chIndex, path);
+}
+
+const char *Channels::getNameForPath(ChannelIndex chIndex, const PathRef &pathRef)
+{
+    RadioPath path;
+    if (radioPathService.resolve(pathRef, path) && chIndex < getNumChannels())
+        return nameOnPath(chIndex, path);
+    return getName(chIndex);
+}
+
+bool Channels::decryptForHash(ChannelIndex chIndex, ChannelHash channelHash, const PathRef &pathRef)
+{
+    if (!channelReceivesOnPath(chIndex, pathRef)) {
+        RadioPath path;
+        if (radioPathService.resolve(pathRef, path) && computePathHash(chIndex, path) == (int16_t)channelHash)
+            LOG_INFO("Decode reject: ch %u hash 0x%02x not on path %u", (unsigned)chIndex, (unsigned)channelHash,
+                     (unsigned)pathRef.id);
+        return false;
+    }
+    const int16_t h = receiveHashForPath(chIndex, pathRef);
+    if (h < 0 || h != channelHash)
+        return false;
+#if RADIO_DEBUG
+    LOG_DEBUG("Use channel %d (path %u hash 0x%x)", chIndex, (unsigned)pathRef.id, channelHash);
+#endif
+    if (setCrypto(chIndex) < 0)
+        return false;
+    return true;
+}
+
+bool Channels::applyPathTable(const RadioPath *paths, uint8_t pathCount, const uint8_t *masks, uint32_t revision)
+{
+    int16_t oldHashes[MAX_NUM_CHANNELS][MAX_RADIO_PATHS];
+    static_assert(sizeof(oldHashes) == sizeof(pathHashCache));
+    memcpy(oldHashes, pathHashCache, sizeof(oldHashes));
+    pathHashReady = false; // until it is filled
+    for (uint8_t i = 0; i < MAX_NUM_CHANNELS; i++) {
+        for (uint8_t j = 0; j < MAX_RADIO_PATHS; j++)
+            pathHashCache[i][j] = -1;
+        pathMask[i] = 0;
+    }
+    if (!paths || pathCount > MAX_RADIO_PATHS)
+        return true;
+    for (uint8_t i = 0; i < MAX_NUM_CHANNELS; i++) {
+        if (i >= getNumChannels() || i >= MAX_NUM_CHANNELS)
+            break;
+        const meshtastic_Channel &ch = getByIndex(i);
+        if (!ch.has_settings || ch.role == meshtastic_Channel_Role_DISABLED)
+            continue;
+        uint8_t mask = masks ? masks[i] : 0;
+        if (mask == 0)
+            mask = 1u; // a channel with no mask is on path 0
+        pathMask[i] = mask;
+        for (uint8_t j = 0; j < pathCount; j++)
+            if ((mask & (uint8_t)(1u << j)) != 0)
+                pathHashCache[i][j] = computePathHash(i, paths[j]);
+    }
+    pathHashRevision = revision;
+    pathHashReady = true;
+    return memcmp(oldHashes, pathHashCache, sizeof(oldHashes)) != 0;
+}
+
+void Channels::clearPathTable()
+{
+    for (uint8_t i = 0; i < MAX_NUM_CHANNELS; i++) {
+        pathMask[i] = 0;
+        for (uint8_t j = 0; j < MAX_RADIO_PATHS; j++)
+            pathHashCache[i][j] = -1;
+    }
+    pathHashRevision = 0;
+    pathHashReady = false;
+}
+
+#endif
 
 /**
  * Validate a channel, fixing any errors as needed
@@ -336,6 +488,9 @@ void Channels::initDefaults()
 #else
     initDefaultChannel(0);
 #endif
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    freshDefaultsPending = true;
+#endif
 }
 
 bool Channels::resolvePrimaryIndex()
@@ -383,6 +538,9 @@ void Channels::onConfigChanged()
 
     for (int i = 0; i < channelFile.channels_count; i++)
         fixupChannel(i);
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    pathHashReady = false; // membership masks and cache are rebuilt with the path table
+#endif
 #if !MESHTASTIC_EXCLUDE_MQTT
     if (channels.anyMqttEnabled() && mqtt && !mqtt->isEnabled()) {
         LOG_DEBUG("MQTT is enabled on at least one channel, so set MQTT thread to run immediately");
@@ -461,6 +619,57 @@ const char *Channels::getName(size_t chIndex)
     return channelName;
 }
 
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static bool isPresetDisplayNameAny(const char *name)
+{
+    if (!name || !*name)
+        return false;
+    for (int p = _meshtastic_Config_LoRaConfig_ModemPreset_MIN; p <= _meshtastic_Config_LoRaConfig_ModemPreset_MAX; p++) {
+        const char *presetName =
+            DisplayFormatters::getModemPresetDisplayName((meshtastic_Config_LoRaConfig_ModemPreset)p, false, true);
+        if (presetName && strcmp(presetName, "Invalid") != 0 && strcmp(name, presetName) == 0)
+            return true;
+    }
+    return false;
+}
+
+// Marks a channel the firmware made, in the otherwise unused ChannelSettings.id. Its fields alone can't tell: a user can
+// make the same channel, and that one must never be renamed or removed.
+static constexpr uint32_t FIRMWARE_MADE_CHANNEL_ID = 0x53424E44; // "SBND"
+
+static bool isFirmwareMadeSidebandChannel(const meshtastic_Channel &ch)
+{
+    if (!ch.has_settings || ch.role != meshtastic_Channel_Role_SECONDARY)
+        return false;
+    if (ch.settings.psk.size != 0 || !isPresetDisplayNameAny(ch.settings.name))
+        return false;
+    if (ch.settings.channel_num != 0 || ch.settings.id != FIRMWARE_MADE_CHANNEL_ID)
+        return false;
+    if (ch.settings.uplink_enabled || ch.settings.downlink_enabled || ch.settings.use_aead)
+        return false;
+    if (!ch.settings.has_module_settings)
+        return false;
+    return ch.settings.module_settings.position_precision == 0 && !ch.settings.module_settings.is_muted;
+}
+
+static void fillFirmwareMadeSidebandChannel(meshtastic_Channel &ch, uint8_t index, const char *name)
+{
+    ch = meshtastic_Channel_init_zero;
+    ch.index = index;
+    ch.has_settings = true;
+    ch.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(ch.settings.name, name, sizeof(ch.settings.name) - 1);
+    ch.settings.id = FIRMWARE_MADE_CHANNEL_ID;
+    ch.settings.psk.size = 0;
+    ch.settings.has_module_settings = true;
+    ch.settings.module_settings.position_precision = 0;
+    ch.settings.module_settings.is_muted = false;
+    ch.settings.uplink_enabled = false;
+    ch.settings.downlink_enabled = false;
+    ch.settings.use_aead = false;
+}
+#endif
+
 bool Channels::isDefaultChannel(ChannelIndex chIndex)
 {
     const auto &ch = getByIndex(chIndex);
@@ -472,8 +681,172 @@ bool Channels::isDefaultChannel(ChannelIndex chIndex)
         if (strcmp(name, presetName) == 0)
             return true;
     }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (ch.has_settings && ch.role != meshtastic_Channel_Role_DISABLED) {
+        RadioPath sidePath;
+        if (sidebandPathForChannel(chIndex, sidePath)) {
+            const char *sideName = radioPathSidebandChannelName(sidePath);
+            if (sideName && strcmp(ch.settings.name, sideName) == 0) {
+                const CryptoKey key = getKey(chIndex);
+                if (key.length == (int)sizeof(defaultpsk) && memcmp(key.bytes, defaultpsk, sizeof(defaultpsk)) == 0)
+                    return true;
+            }
+        }
+    }
+#endif
     return false;
 }
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+bool Channels::sidebandPathForChannel(ChannelIndex chIndex, RadioPath &path)
+{
+    const uint8_t mask = pathMaskFor(chIndex);
+    if (!mask)
+        return false;
+    const uint8_t pathCount = radioPathService.publishedPathCount();
+    for (uint8_t id = 1; id < pathCount && id < MAX_RADIO_PATHS; id++) {
+        if (!(mask & (uint8_t)(1u << id)))
+            continue;
+        const PathRef ref = radioPathService.refFor(id);
+        if (!ref.valid() || radioPathService.pathRole(ref) != RadioPathRole::Derived)
+            continue;
+        if (radioPathService.resolve(ref, path))
+            return true;
+    }
+    return false;
+}
+
+meshtastic_Channel Channels::claimedByUser(const meshtastic_Channel &c)
+{
+    meshtastic_Channel out = c;
+    if (c.settings.id != FIRMWARE_MADE_CHANNEL_ID || c.index >= getNumChannels())
+        return out;
+    // A client that sends the whole channel set back unchanged has claimed nothing
+    const meshtastic_Channel &old = getByIndex(c.index);
+    uint8_t oldBytes[meshtastic_Channel_size], newBytes[meshtastic_Channel_size];
+    const size_t oldLen = pb_encode_to_bytes(oldBytes, sizeof(oldBytes), &meshtastic_Channel_msg, &old);
+    const size_t newLen = pb_encode_to_bytes(newBytes, sizeof(newBytes), &meshtastic_Channel_msg, &c);
+    if (oldLen != newLen || memcmp(oldBytes, newBytes, oldLen) != 0)
+        out.settings.id = 0;
+    return out;
+}
+
+bool Channels::takeFreshDefaultsPending()
+{
+    const bool pending = freshDefaultsPending;
+    freshDefaultsPending = false;
+    return pending;
+}
+
+bool Channels::syncDefaultSidebandChannels(const AutoSidebandPreset *presets, uint8_t count)
+{
+    const uint8_t numChannels = getNumChannels();
+    if (numChannels == 0)
+        return false;
+    char targetNames[MAX_NUM_CHANNELS][12] = {};
+    uint8_t targetCount = 0;
+    const bool licensed = owner.is_licensed;
+    // A primary the user named after the preset is the user's channel, not the default one
+    const bool allowed =
+        !licensed && isDefaultChannel(primaryIndex) && channelFile.channels[primaryIndex].settings.name[0] == '\0';
+    if (!licensed && presets) {
+        for (uint8_t i = 0; i < count && targetCount < MAX_NUM_CHANNELS; i++) {
+            if (!presets[i].name[0])
+                continue;
+            bool duplicate = false;
+            for (uint8_t t = 0; t < targetCount; t++)
+                if (strcmp(targetNames[t], presets[i].name) == 0) {
+                    duplicate = true;
+                    break;
+                }
+            if (!duplicate) {
+                strncpy(targetNames[targetCount], presets[i].name, sizeof(targetNames[targetCount]) - 1);
+                targetCount++;
+            }
+        }
+    }
+
+    bool targetOccupied[MAX_NUM_CHANNELS] = {};
+    bool firmwareOwned[MAX_NUM_CHANNELS] = {};
+    bool keptFirmware[MAX_NUM_CHANNELS] = {};
+    for (uint8_t ch = 0; ch < numChannels && ch < MAX_NUM_CHANNELS; ch++) {
+        const meshtastic_Channel &c = channelFile.channels[ch];
+        if (c.has_settings && c.role != meshtastic_Channel_Role_DISABLED && c.settings.name[0]) {
+            for (uint8_t t = 0; t < targetCount; t++)
+                if (strcmp(c.settings.name, targetNames[t]) == 0) {
+                    targetOccupied[t] = true;
+                    break;
+                }
+        }
+        firmwareOwned[ch] = isFirmwareMadeSidebandChannel(c);
+        if (firmwareOwned[ch] && c.settings.name[0]) {
+            for (uint8_t t = 0; t < targetCount; t++)
+                if (strcmp(c.settings.name, targetNames[t]) == 0) {
+                    keptFirmware[ch] = true;
+                    targetOccupied[t] = true;
+                    break;
+                }
+        }
+    }
+
+    uint8_t obsoleteFirmware[MAX_NUM_CHANNELS] = {};
+    uint8_t obsoleteCount = 0;
+    for (uint8_t ch = 0; ch < numChannels && ch < MAX_NUM_CHANNELS; ch++)
+        if (firmwareOwned[ch] && !keptFirmware[ch])
+            obsoleteFirmware[obsoleteCount++] = ch;
+
+    bool changed = false;
+    uint8_t obsoleteCursor = 0;
+    for (uint8_t t = 0; t < targetCount; t++) {
+        if (targetOccupied[t])
+            continue;
+        if (obsoleteCursor < obsoleteCount) {
+            const uint8_t slot = obsoleteFirmware[obsoleteCursor++];
+            meshtastic_Channel c = channelFile.channels[slot];
+            memset(c.settings.name, 0, sizeof(c.settings.name));
+            strncpy(c.settings.name, targetNames[t], sizeof(c.settings.name) - 1);
+            setChannel(c);
+            targetOccupied[t] = true;
+            changed = true;
+        }
+    }
+
+    if (allowed) {
+        bool noRoomLogged = false;
+        for (uint8_t t = 0; t < targetCount; t++) {
+            if (targetOccupied[t])
+                continue;
+            bool placed = false;
+            for (uint8_t ch = 0; ch < numChannels && ch < MAX_NUM_CHANNELS; ch++) {
+                if (ch == primaryIndex || channelFile.channels[ch].role != meshtastic_Channel_Role_DISABLED)
+                    continue;
+                meshtastic_Channel c;
+                fillFirmwareMadeSidebandChannel(c, ch, targetNames[t]);
+                setChannel(c);
+                targetOccupied[t] = true;
+                placed = true;
+                changed = true;
+                break;
+            }
+            if (!placed && !noRoomLogged) {
+                LOG_WARN("No free channel slot for sideband default channel %s", targetNames[t]);
+                noRoomLogged = true;
+            }
+        }
+    }
+
+    while (obsoleteCursor < obsoleteCount) {
+        const uint8_t slot = obsoleteFirmware[obsoleteCursor++];
+        meshtastic_Channel c = meshtastic_Channel_init_zero;
+        c.index = slot;
+        c.has_settings = true;
+        c.role = meshtastic_Channel_Role_DISABLED;
+        setChannel(c);
+        changed = true;
+    }
+    return changed;
+}
+#endif
 
 bool cryptoKeyIsPublic(const CryptoKey &key)
 {

@@ -639,6 +639,40 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define MESHTASTIC_EXCLUDE_ADMIN 1
 #endif
 
+// Radio paths: whole feature or individual sub-features may be excluded at compile time.
+// Default: included. Excluding the whole feature forces every sub-feature off.
+#ifndef MESHTASTIC_EXCLUDE_RADIO_PATHS
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS 0
+#endif
+#ifndef MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS MESHTASTIC_EXCLUDE_RADIO_PATHS
+#endif
+#ifndef MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX MESHTASTIC_EXCLUDE_RADIO_PATHS
+#endif
+#ifndef MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT MESHTASTIC_EXCLUDE_RADIO_PATHS
+#endif
+#ifndef MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT MESHTASTIC_EXCLUDE_RADIO_PATHS
+#endif
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+#undef MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS 1
+#undef MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS_BEACON_RX 1
+#undef MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT 1
+#undef MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT
+#define MESHTASTIC_EXCLUDE_RADIO_PATHS_TRANSPARENT 1
+#endif
+
+// 1 = accept any overheard copy with our header as an implicit ACK, without comparing it with the frame we sent. Anyone
+// can then stop our retries with a forged copy: only for a board without the flash for the check.
+#ifndef MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
+#define MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK 0
+#endif
+
 // Store & Forward is implemented only for ESP32 and Portduino
 #if !defined(ARCH_ESP32) && !defined(ARCH_PORTDUINO) && !defined(MESHTASTIC_EXCLUDE_STOREFORWARD)
 #define MESHTASTIC_EXCLUDE_STOREFORWARD 1

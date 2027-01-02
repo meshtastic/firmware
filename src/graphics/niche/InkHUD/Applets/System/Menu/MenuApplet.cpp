@@ -358,14 +358,13 @@ static void applyLoRaRegion(meshtastic_Config_LoRaConfig_RegionCode region)
 
     config.lora.tx_enabled = true;
 
-    initRegion();
-
-    if (myRegion && getEffectiveDutyCycle() < 100) {
+    const RegionInfo *newRegion = getRegion(region);
+    if (newRegion && getEffectiveDutyCycle(newRegion) < 100) {
         config.lora.ignore_mqtt = true;
     }
 
 #if !MESHTASTIC_EXCLUDE_MQTT
-    if (MQTT::applyRegionRootTopic(myRegion->name))
+    if (MQTT::applyRegionRootTopic(newRegion->name))
         changes |= SEGMENT_MODULECONFIG;
 #endif
     // Notify UI that changes are being applied

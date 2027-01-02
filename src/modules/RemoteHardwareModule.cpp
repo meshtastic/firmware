@@ -104,8 +104,10 @@ bool RemoteHardwareModule::handleReceivedProtobuf(const meshtastic_MeshPacket &r
             r.gpio_mask = p.gpio_mask;
             meshtastic_MeshPacket *p2 = allocDataProtobuf(r);
             if (p2) {
-                setReplyTo(p2, req);
-                myReply = p2;
+                if (setReplyTo(p2, req))
+                    myReply = p2;
+                else
+                    packetPool.release(p2);
             }
             break;
         }

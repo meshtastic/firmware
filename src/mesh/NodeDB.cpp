@@ -15,9 +15,11 @@
 #include "PacketHistory.h"
 #include "PowerFSM.h"
 #include "RadioInterface.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "SPILock.h"
 #include "SafeFile.h"
+#include "Throttle.h"
 #include "TransmitHistory.h"
 #include "TypeConversions.h"
 #include "UptimeClock.h"
@@ -718,6 +720,9 @@ NodeDB::NodeDB()
     }
 
     resetRadioConfig(); // If bogus settings got saved, then fix them
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    noteCommittedLoraSettings();
+#endif
     // nodeDB->LOG_DEBUG("region=%d, NODENUM=0x%x, dbsize=%d", config.lora.region, myNodeInfo.my_node_num, numMeshNodes);
 
     // Uncomment below to always enable UDP broadcasts
@@ -827,8 +832,14 @@ NodeDB::NodeDB()
     // with no-key UNSET defaults. Runtime reconfiguration (admin set) still persists normally.
     if (!configDecodeFailed && configCRC != crc32Buffer(&config, sizeof(config)))
         saveWhat |= SEGMENT_CONFIG;
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (channelFileCRC != crc32Buffer(&channelFile, sizeof(channelFile)) || channelFileInstalled)
+        saveWhat |= SEGMENT_CHANNELS;
+    channelFileInstalled = false;
+#else
     if (channelFileCRC != crc32Buffer(&channelFile, sizeof(channelFile)))
         saveWhat |= SEGMENT_CHANNELS;
+#endif
 
     if (config.position.gps_enabled) {
         config.position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
@@ -982,11 +993,15 @@ template <typename Map> void evictSatelliteOverCap(NodeDB &db, Map &map, NodeNum
 }
 } // namespace
 
-void NodeDB::resetRadioConfig(bool is_fresh_install)
+bool NodeDB::resetRadioConfig(bool is_fresh_install)
 {
     if (is_fresh_install) {
         radioGeneration++;
     }
+
+    // Canonicalise operator settings at the commit boundary, before radio programming reads them.
+    if (config.has_lora)
+        RadioInterface::clampConfigLora(config.lora);
 
     if (channelFile.channels_count != MAX_NUM_CHANNELS) {
         LOG_INFO("Set default channel and radio prefs");
@@ -1002,6 +1017,193 @@ void NodeDB::resetRadioConfig(bool is_fresh_install)
 
     // Update the global myRegion
     initRegion();
+    if (!radioPathService.rebuildFromSettings()) {
+        LOG_ERROR("Radio path rebuild failed");
+        return false;
+    }
+    clearRfEvidence();
+    return true;
+}
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+void NodeDB::noteCommittedLoraSettings()
+{
+    const meshtastic_Config_LoRaConfig &lora = config.lora;
+    sidebandLoraBaseline.valid = true;
+    sidebandLoraBaseline.region = lora.region;
+    sidebandLoraBaseline.usePreset = lora.use_preset;
+    sidebandLoraBaseline.preset = lora.modem_preset;
+    sidebandLoraBaseline.bandwidth = lora.bandwidth;
+    sidebandLoraBaseline.spreadFactor = lora.spread_factor;
+    sidebandLoraBaseline.channelNum = lora.channel_num;
+    sidebandLoraBaseline.overrideFrequency = lora.override_frequency;
+}
+
+bool NodeDB::loraSidebandSettingsChanged(const meshtastic_Config_LoRaConfig &lora) const
+{
+    if (!sidebandLoraBaseline.valid)
+        return false;
+    if (sidebandLoraBaseline.region != lora.region || sidebandLoraBaseline.usePreset != lora.use_preset ||
+        sidebandLoraBaseline.channelNum != lora.channel_num || sidebandLoraBaseline.overrideFrequency != lora.override_frequency)
+        return true;
+    if (lora.use_preset)
+        return sidebandLoraBaseline.preset != lora.modem_preset;
+    return sidebandLoraBaseline.bandwidth != lora.bandwidth || sidebandLoraBaseline.spreadFactor != lora.spread_factor;
+}
+
+bool NodeDB::syncSidebandChannelsForSettings(bool consumeFresh)
+{
+    AutoSidebandPreset presets[MAX_NUM_CHANNELS];
+    const uint8_t count = radioPathService.automaticSidebandPresets(presets, MAX_NUM_CHANNELS);
+    if (consumeFresh)
+        (void)channels.takeFreshDefaultsPending();
+    if (!channels.syncDefaultSidebandChannels(presets, count))
+        return false;
+    channels.onConfigChanged();
+    (void)forgetChannelProofs();
+    return true;
+}
+#endif
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+bool NodeDB::sidebandWorkPending() const
+{
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    return sidebandChannelsSavePending || (radioPathService.hearsSeveralSfs() && loraSidebandSettingsChanged(config.lora));
+#else
+    return false;
+#endif
+}
+#endif
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+static void resumeAfterDrain(RadioInterface *rIf)
+{
+    if (router)
+        router->resumeRadioPathWork();
+    else if (rIf)
+        rIf->resumePathWork();
+}
+#endif
+
+bool NodeDB::applyCommittedRadioConfig(bool *sidebandChannelsChanged, bool *busy)
+{
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    (void)busy;
+#endif
+    if (sidebandChannelsChanged)
+        *sidebandChannelsChanged = false;
+    RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    resetRadioConfig();
+    if (rIf)
+        rIf->reconfigure();
+    refreshCommittedLoraSlot();
+    return true;
+#else
+    if (config.has_lora)
+        RadioInterface::clampConfigLora(config.lora);
+    // Most saves leave the radio paths alone: apply those without dropping the traffic in progress
+    if (channelFile.channels_count == MAX_NUM_CHANNELS && !sidebandWorkPending() && radioPathService.settingsMatchTable()) {
+        channels.onConfigChanged();
+        initRegion();
+        if (radioPathService.refreshChannels())
+            clearRfEvidence(); // it records channel numbers, and they may now be other channels
+        if (rIf && !rIf->reconfigure()) {
+            LOG_ERROR("Radio reconfigure failed; radio disabled, settings unsaved");
+            rIf->disable();
+            return false;
+        }
+        refreshCommittedLoraSlot();
+        return true;
+    }
+    if (router)
+        router->drainRadioPathWork();
+    if (busy && radioPathService.isPinned()) {
+        *busy = true;
+        resumeAfterDrain(rIf);
+        return false;
+    }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (radioPathService.hearsSeveralSfs() && loraSidebandSettingsChanged(config.lora)) {
+        initRegion();
+        if (syncSidebandChannelsForSettings(false))
+            sidebandChannelsSavePending = true;
+    }
+    if (sidebandChannelsChanged)
+        *sidebandChannelsChanged = sidebandChannelsSavePending;
+#endif
+    if (!resetRadioConfig()) {
+        LOG_ERROR("Radio path rebuild failed; radio disabled, settings unsaved");
+        if (rIf)
+            rIf->disable();
+        if (router)
+            router->resumeRadioPathWork();
+        return false;
+    }
+    bool ok = true;
+    if (rIf) {
+        ok = rIf->reconfigure();
+        if (!ok) {
+            LOG_ERROR("Radio reconfigure failed; radio disabled, settings unsaved");
+            rIf->disable();
+        }
+    }
+    if (ok) {
+        refreshCommittedLoraSlot();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+        noteCommittedLoraSettings();
+        sidebandChannelsSavePending = false;
+#endif
+    }
+    // Keep readers paused through publication of the committed slot as well as channels/paths.
+    if (router)
+        router->resumeRadioPathWork();
+    else if (rIf)
+        rIf->resumePathWork();
+    return ok;
+#endif
+}
+
+bool NodeDB::applyCommittedBeaconConfig(bool *busy)
+{
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    (void)busy;
+    return true; // beacons read their targets as they send
+#else
+    if (!radioPathService.beaconPathsChanged())
+        return true;
+    if (router)
+        router->drainRadioPathWork();
+    RadioInterface *rIf = router ? router->getRadioIface() : nullptr;
+    if (busy && radioPathService.isPinned()) {
+        *busy = true;
+        resumeAfterDrain(rIf);
+        return false;
+    }
+    if (!radioPathService.rebuildFromSettings()) {
+        LOG_ERROR("Beacon path rebuild failed; radio disabled");
+        if (rIf)
+            rIf->disable();
+        if (router)
+            router->resumeRadioPathWork();
+        return false;
+    }
+    if (rIf && !rIf->reconfigure()) {
+        LOG_ERROR("Listen-set reprogramming failed; radio disabled");
+        rIf->disable();
+        if (router)
+            router->resumeRadioPathWork();
+        return false;
+    }
+    // Clear stale-path evidence while readers are still paused, before reception resumes.
+    clearRfEvidence();
+    if (router)
+        router->resumeRadioPathWork();
+    else if (rIf)
+        rIf->resumePathWork();
+    return true;
+#endif
 }
 
 LoraSlotSnapshot loraSlotSnapshotFrom(const meshtastic_Config_LoRaConfig &lora, const char *primaryChannelName)
@@ -1054,19 +1256,200 @@ LoraSlotSnapshot NodeDB::currentLoraSlot() const
 
 void NodeDB::refreshCommittedLoraSlot()
 {
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     // A beacon TX parks the radio on someone else's preset and puts it back; config.lora is not the
     // committed config for that window, and adopting it would read every node as unheard meanwhile.
     if (loraSlotTransient)
         return;
+#endif
     committedSlot = currentLoraSlot().fingerprint();
 }
 
-void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp)
+NodeRfEvidence *NodeDB::findOrCreateRfEvidence(NodeNum num)
+{
+    for (auto &e : rfEvidence)
+        if (e.num == num)
+            return &e;
+    if (num == 0)
+        return nullptr;
+    if (rfEvidence.size() >= (size_t)MAX_NUM_NODES) {
+        rfEvidence[0] = NodeRfEvidence{};
+        rfEvidence[0].num = num;
+        return &rfEvidence[0];
+    }
+    rfEvidence.push_back(NodeRfEvidence{});
+    NodeRfEvidence &e = rfEvidence.back();
+    e.num = num;
+    return &e;
+}
+
+void NodeDB::noteRfEvidence(NodeNum num, const PathRef &path, uint8_t channel, bool direct)
+{
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
+        return;
+    concurrency::LockGuard guard(&rfEvidenceLock);
+    NodeRfEvidence *e = findOrCreateRfEvidence(num);
+    if (!e)
+        return;
+    const uint8_t bit = (uint8_t)(1u << path.id);
+    e->heardMask |= bit;
+    if (direct)
+        e->directMask |= bit;
+    e->lastPath = path.id;
+    e->lastChannel =
+        (channel < channels.getNumChannels() && channels.channelOnPath(channel, path)) ? channel : RADIO_PATH_CHANNEL_INVALID;
+}
+
+bool NodeDB::getRfEvidence(NodeNum num, NodeRfEvidence &out) const
+{
+    concurrency::LockGuard guard(&rfEvidenceLock);
+    for (const auto &e : rfEvidence)
+        if (e.num == num) {
+            out = e;
+            return true;
+        }
+    return false;
+}
+
+uint8_t NodeDB::getLastHeardPath(NodeNum num) const
+{
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.lastPath : RADIO_PATH_INVALID_ID;
+}
+
+uint8_t NodeDB::getLastHeardChannel(NodeNum num) const
+{
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.lastChannel : RADIO_PATH_CHANNEL_INVALID;
+}
+
+uint8_t NodeDB::getHeardPathMask(NodeNum num) const
+{
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.heardMask : 0;
+}
+
+uint8_t NodeDB::getDirectPathMask(NodeNum num) const
+{
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.directMask : 0;
+}
+
+uint8_t NodeDB::getProvenPathMask(NodeNum num) const
+{
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.provenMask : 0;
+}
+
+uint8_t NodeDB::getFailedPathMask(NodeNum num) const
+{
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) ? e.failedMask : 0;
+}
+
+void NodeDB::notePathAck(NodeNum num, const PathRef &path)
+{
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
+        return;
+    concurrency::LockGuard guard(&rfEvidenceLock);
+    NodeRfEvidence *e = findOrCreateRfEvidence(num);
+    if (!e)
+        return;
+    const uint8_t bit = (uint8_t)(1u << path.id);
+    e->provenMask |= bit;
+    e->failedMask &= (uint8_t)~bit;
+    e->suppressUntilMsec[path.id] = 0;
+}
+
+void NodeDB::notePathFailure(NodeNum num, const PathRef &path, uint32_t suppressUntilMsec)
+{
+    if (!num || num == getNodeNum() || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path))
+        return;
+    concurrency::LockGuard guard(&rfEvidenceLock);
+    NodeRfEvidence *e = findOrCreateRfEvidence(num);
+    if (!e)
+        return;
+    const uint8_t bit = (uint8_t)(1u << path.id);
+    e->provenMask &= (uint8_t)~bit; // a failure overrides an older ACK proof on this path
+    e->failedMask |= bit;
+    e->suppressUntilMsec[path.id] = suppressUntilMsec;
+}
+
+bool NodeDB::isPathProven(NodeNum num, const PathRef &path) const
+{
+    NodeRfEvidence e;
+    return getRfEvidence(num, e) && path.valid() && path.id < RADIO_PATH_HEARD_IDS && radioPathService.isLive(path) &&
+           (e.provenMask & (uint8_t)(1u << path.id)) != 0;
+}
+
+bool NodeDB::isPathSuppressed(NodeNum num, const PathRef &path, uint32_t nowMsec) const
+{
+    NodeRfEvidence e;
+    if (!getRfEvidence(num, e) || !path.valid() || path.id >= RADIO_PATH_HEARD_IDS || !radioPathService.isLive(path) ||
+        !(e.failedMask & (uint8_t)(1u << path.id)))
+        return false;
+    const uint32_t deadline = e.suppressUntilMsec[path.id];
+    if (deadline == 0)
+        return false;
+    return !Throttle::deadlinePassedAt(nowMsec, deadline);
+}
+
+bool NodeDB::getLastHeardPair(NodeNum num, uint8_t &pathId, uint8_t &channel) const
+{
+    NodeRfEvidence e;
+    if (!getRfEvidence(num, e) || e.lastPath == RADIO_PATH_INVALID_ID)
+        return false;
+    pathId = e.lastPath;
+    channel = e.lastChannel;
+    return true;
+}
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+void NodeDB::clearRfEvidence()
+{
+    concurrency::LockGuard guard(&rfEvidenceLock);
+    rfEvidence.clear();
+}
+
+void NodeDB::eraseRfEvidence(NodeNum num)
+{
+    concurrency::LockGuard guard(&rfEvidenceLock);
+    for (auto it = rfEvidence.begin(); it != rfEvidence.end(); ++it) {
+        if (it->num == num) {
+            rfEvidence.erase(it);
+            return;
+        }
+    }
+}
+#endif
+
+void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPacket &mp, const RxContext *rxIn)
 {
     // RF-origin only (a via_mqtt rebroadcast proves the gateway is in earshot, not the node); not
-    // has_rx_rssi-gated, as SimRadio omits it. Live slot, so a beacon-preset hear fails to match home.
-    if (!info || mp.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA || mp.via_mqtt)
+    // has_rx_rssi-gated, as SimRadio omits it.
+    if (!info || !isLoraTransport(mp.transport_mechanism) || mp.via_mqtt)
         return;
+    if (radioPathService.hasUnknownRxCapture(&mp) || (rxIn && (rxIn->flags & RX_CONTEXT_PHYSICAL) && !rxContextIsValid(*rxIn)))
+        return;
+    const RxContext *rx = rxIn;
+    if (rx && rxContextIsValid(*rx)) {
+        if (!(rx->flags & RX_CONTEXT_AUTHENTICATED) || !radioPathService.validateRxContext(*rx))
+            return;
+        const bool channelOk =
+            !mp.pki_encrypted && mp.channel < channels.getNumChannels() && channels.channelOnPath(mp.channel, rx->path);
+        noteRfEvidence(mp.from, rx->path, channelOk ? mp.channel : RADIO_PATH_CHANNEL_INVALID, getHopsAway(mp, 1) == 0);
+        // Legacy projection follows the committed lead path only; target/stale captures do not stamp home.
+        if (rx->path.id == 0) {
+            const uint16_t slot = currentLoraSlot().fingerprint();
+            if (!nodeInfoLiteHeardOnSlot(info, slot)) {
+                nodeInfoLiteSetHeardSlot(info, slot);
+                if (nodeInfoLiteHasUser(info))
+                    nodeDatabaseDirty = true;
+            }
+        }
+        return;
+    }
+    // No captured path (legacy/synthetic frame): retain the live-slot fingerprint behaviour.
     const uint16_t slot = currentLoraSlot().fingerprint();
     if (nodeInfoLiteHeardOnSlot(info, slot))
         return;
@@ -1076,11 +1459,11 @@ void NodeDB::stampRfHear(meshtastic_NodeInfoLite *info, const meshtastic_MeshPac
         nodeDatabaseDirty = true;
 }
 
-void NodeDB::noteRfHear(const meshtastic_MeshPacket &mp)
+void NodeDB::noteRfHear(const meshtastic_MeshPacket &mp, const RxContext *rx)
 {
     if (mp.which_payload_variant != meshtastic_MeshPacket_decoded_tag || !mp.from || mp.from == getNodeNum())
         return;
-    stampRfHear(getMeshNode(mp.from), mp);
+    stampRfHear(getMeshNode(mp.from), mp, rx);
 }
 
 bool NodeDB::factoryReset(bool eraseBleBonds)
@@ -1131,6 +1514,9 @@ bool NodeDB::factoryReset(bool eraseBleBonds)
     installDefaultChannels();
     // third, write everything to disk
     saveToDisk();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    channelFileInstalled = false;
+#endif
     if (eraseBleBonds) {
         LOG_INFO("Erase BLE bonds");
 #ifdef ARCH_ESP32
@@ -2015,6 +2401,20 @@ void NodeDB::installDefaultChannels()
     LOG_INFO("Install default ChannelFile");
     memset(&channelFile, 0, sizeof(meshtastic_ChannelFile));
     channelFile.version = DEVICESTATE_CUR_VER;
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (radioType == LR2021_RADIO) {
+        channelFileInstalled = true;
+        channels.initDefaults();
+        if (owner.is_licensed)
+            channels.ensureLicensedOperation();
+        channels.onConfigChanged();
+        if (config.has_lora)
+            RadioInterface::clampConfigLora(config.lora);
+        initRegion();
+        (void)syncSidebandChannelsForSettings(true);
+        noteCommittedLoraSettings();
+    }
+#endif
 }
 
 void NodeDB::resetNodes(bool keepFavorites)
@@ -2048,6 +2448,7 @@ void NodeDB::resetNodes(bool keepFavorites)
         std::fill(nodeDatabase.nodes.begin() + 1, nodeDatabase.nodes.end(), meshtastic_NodeInfoLite());
     }
     (void)ourNum;
+    clearRfEvidence();
 #if WARM_NODE_COUNT > 0
     warmStore.clear(); // warm entries are never favorites; a DB reset clears them too
 #endif
@@ -2088,6 +2489,7 @@ void NodeDB::removeNodeByNum(NodeNum nodeNum)
     // Drop the node's satellite stores and warm-tier copy regardless of which tier it lived in, so
     // an explicit removal fully forgets it.
     eraseNodeSatellites(nodeNum);
+    eraseRfEvidence(nodeNum);
 #if WARM_NODE_COUNT > 0
     // Explicit user removal: don't let the warm tier resurrect the node
     warmStore.remove(nodeNum);
@@ -2409,6 +2811,7 @@ void NodeDB::cleanupMeshDB()
 #endif
 
                 eraseNodeSatellites(gone);
+                eraseRfEvidence(gone);
             }
             removed++;
         }
@@ -2679,8 +3082,9 @@ void NodeDB::clampLoadedLoraConfig()
 {
     // Coerce LoRa config fields derived from presets while bootstrapping.
     // Some clients/UI components display bandwidth/spread_factor directly from config even in preset mode.
-    if (config.has_lora && config.lora.use_preset) {
-        // A fresh install has no channels yet (initDefaults() fills them later), and fixing up a slot of an
+    if (config.has_lora) {
+        // A fresh install has no channel table yet (initDefaults() fills it later), unless automatic
+        // sidebands installed the default channels early for a known LR2021 radio; fixing up a slot of an
         // empty table would write getByIndex()'s shared dummy channel
         if (channels.getNumChannels() > 0) {
             // A table with no PRIMARY would hash whatever slot 0 holds, and the slot it picks is saved
@@ -3327,14 +3731,30 @@ bool NodeDB::reloadFromDisk()
         migrationSavePending = false;
     }
 
-    // Push the now-real config to the radio.
-    if (rIface) {
-        channels.onConfigChanged();
-        rIface->reconfigure();
+    // Push the now-real config through the same owner transaction as an admin/UI commit.
+    bool sidebandChannelsChanged = false;
+    bool applied = false;
+    for (int tries = 0; tries < 50; tries++) { // another task may still hold a packet for a moment
+        bool busy = false;
+        applied = applyCommittedRadioConfig(&sidebandChannelsChanged, tries < 49 ? &busy : nullptr);
+        if (!busy)
+            break;
+        delay(10);
     }
-    // The unlock replaced the locked-default config with the operator's, so the boot snapshot
-    // describes a slot we were never on.
-    refreshCommittedLoraSlot();
+    if (!applied)
+        LOG_ERROR("Reconfigure failed after unlock; radio disabled until reboot");
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    else {
+        int saveWhat = 0;
+        if (sidebandChannelsChanged)
+            saveWhat |= SEGMENT_CHANNELS | SEGMENT_NODEDATABASE;
+        if (channelFileInstalled)
+            saveWhat |= SEGMENT_CHANNELS;
+        channelFileInstalled = false;
+        if (saveWhat)
+            saveToDisk(saveWhat);
+    }
+#endif
     return true;
 }
 
@@ -4267,7 +4687,7 @@ bool NodeDB::updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelInde
 
 /// given a subpacket sniffed from the network, update our DB state
 /// we updateGUI and updateGUIforNode if we think our this change is big enough for a redraw
-void NodeDB::updateFrom(const meshtastic_MeshPacket &mp)
+void NodeDB::updateFrom(const meshtastic_MeshPacket &mp, const RxContext *rx)
 {
     if (mp.from == getNodeNum()) {
         LOG_DEBUG("Ignore update from self");
@@ -4311,12 +4731,12 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp)
         // too (so the client treats restored history as if heard over the air) but never has_rx_rssi.
         // Replay packets don't reach updateFrom() today; this check guards against a future change that
         // routes them back through this path silently recording a replayed rx_snr as a fresh measurement.
-        if (mp.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && mp.has_rx_rssi) {
+        if (isLoraTransport(mp.transport_mechanism) && mp.has_rx_rssi) {
             info->snr = mp.rx_snr; // keep the most recent SNR we received for this node.
             nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_HAS_SNR_MASK, true);
         }
 
-        stampRfHear(info, mp);
+        stampRfHear(info, mp, rx);
 
         nodeInfoLiteSetBit(info, NODEINFO_BITFIELD_VIA_MQTT_MASK,
                            mp.via_mqtt); // Store if we received this packet via MQTT
@@ -4333,8 +4753,7 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp)
         // conservative direction. This intentionally does not agree with the `hopsAway >= 0`
         // gate below, which rejects the same -1 rather than storing it as a fabricated 0 -
         // the histogram and the stored hops_away serve different purposes.
-        if (mp.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && !mp.via_mqtt &&
-            hopScalingModule) {
+        if (isLoraTransport(mp.transport_mechanism) && !mp.via_mqtt && hopScalingModule) {
             uint8_t hopCount = std::max(int8_t(0), getHopsAway(mp));
             hopScalingModule->samplePacketForHistogram(mp.from, hopCount);
         }
@@ -4910,6 +5329,7 @@ meshtastic_NodeInfoLite *NodeDB::getOrCreateMeshNode(NodeNum n)
                                  evicted.role, warmProtectedCategory(evicted), nodeInfoLiteHasXeddsaSigned(&evicted));
 #endif
                 eraseNodeSatellites(evicted.num);
+                eraseRfEvidence(evicted.num);
                 // Shove the remaining nodes down the chain
                 for (int i = oldestIndex; i < numMeshNodes - 1; i++) {
                     meshNodes->at(i) = meshNodes->at(i + 1);
@@ -5290,8 +5710,23 @@ bool NodeDB::restorePreferences(meshtastic_AdminMessage_BackupLocation location,
                 restoreWhat |= SEGMENT_CHANNELS;
                 LOG_WARN("Licensed operation sanitized restored channel encryption/admin access");
             }
+            if (restoreWhat & SEGMENT_CONFIG) {
+                RadioInterface::clampConfigLora(config.lora);
+                initRegion();
+            }
             if (restoreWhat & SEGMENT_CHANNELS)
                 channels.onConfigChanged();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+            if (radioType == LR2021_RADIO && channels.getNumChannels() > 0 &&
+                (restoreWhat & (SEGMENT_CONFIG | SEGMENT_CHANNELS))) {
+                if (config.has_lora)
+                    RadioInterface::clampConfigLora(config.lora);
+                initRegion();
+                if (syncSidebandChannelsForSettings(true))
+                    restoreWhat |= SEGMENT_CHANNELS | SEGMENT_NODEDATABASE;
+            }
+            noteCommittedLoraSettings();
+#endif
 
             // Restore reboots without going through MeshService::reloadConfig(), which is where the
             // committed slot is otherwise re-read.

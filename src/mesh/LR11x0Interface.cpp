@@ -174,7 +174,7 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     RadioLibInterface::init();
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+    if (getResolvedPath().region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
         limitPower(LR1120_MAX_POWER);
     } else {
         limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
@@ -197,6 +197,8 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     // Timestamped brackets so a hang inside RadioLib leaves a dangling "attempt" line in the boot log
     auto tryBegin = [&](int attempt, float vref) {
+        if (!worthStarting())
+            return (int)RADIOLIB_ERR_CHIP_NOT_FOUND;
         uint32_t attemptStart = millis();
         LOG_INFO("LR11x0 begin() attempt %d: tcxoVoltage=%.3fV at t=%ums", attempt, vref, attemptStart);
         int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, vref);
@@ -266,6 +268,9 @@ template <typename T> bool LR11x0Interface<T>::init()
 
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || lr11x0SpiFailed(res))
         return false;
+    // Any other error is a setting it refused. Radio 1 would pass for listening on a path it was never given.
+    if (res != RADIOLIB_ERR_NONE && radioIndex != 0)
+        return false;
 
     LR11x0VersionInfo_t version;
     res = lora.getVersionInfo(&version);
@@ -318,6 +323,8 @@ template <typename T> bool LR11x0Interface<T>::init()
         applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
         res = lora.setCRC(2);
     }
+    if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
 
     // FIXME: May want to set depending on a definition, currently all LR1110 variant files use the DC-DC regulator option
     if (res == RADIOLIB_ERR_NONE)
@@ -347,7 +354,7 @@ template <typename T> bool LR11x0Interface<T>::init()
 #endif
 
     if (res == RADIOLIB_ERR_NONE) {
-        if (config.lora.sx126x_rx_boosted_gain) { // the name is unfortunate but historically accurate
+        if (getResolvedPath().rxGain) { // the name is unfortunate but historically accurate
             res = lora.setRxBoostedGainMode(true);
             LOG_INFO("Set RX gain to boosted mode; result: %d", res);
         } else {
@@ -390,7 +397,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setCodingRate(cr, cr != 7); // use long interleaving except if CR is 4/7 which doesn't support it
+    err = programCodingRate(lora);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("LR11x0 setCodingRate(%u) %s%d", cr, radioLibErr, err);
         return err;
@@ -402,7 +409,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+    if (getResolvedPath().region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
         limitPower(LR1120_MAX_POWER);
     } else {
         limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
@@ -427,7 +434,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
     }
 
     // Apply RX gain mode - valid in STDBY, matches resetAGC() pattern
-    err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    err = lora.setRxBoostedGainMode(getResolvedPath().rxGain != 0);
     if (err != RADIOLIB_ERR_NONE)
         LOG_WARN("LR11x0 setRxBoostedGainMode %s%d", radioLibErr, err);
 
@@ -436,21 +443,24 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
 
 template <typename T> bool LR11x0Interface<T>::reinitChip()
 {
-    // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
-    // config value, and the recovery path reaches begin() without passing through the params clamp
-    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
+    // Recovery reaches begin() without the params path, so convert the resolved path power here.
+    if (getResolvedPath().region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) { // clamp if wide freq range
         limitPower(LR1120_MAX_POWER);
     } else {
         limitPower(LR1110_MAX_POWER); // default clamp for non-wide freq range
     }
 
     rxArmedContinuous = false; // begin() resets the chip
+    if (!worthStarting())
+        return false;
     int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, resolvedTcxoVoltage);
     if (res == RADIOLIB_ERR_NONE) {
         // begin() reset the delay to RadioLib's default
         applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
         res = lora.setCRC(2);
     }
+    if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
     if (res == RADIOLIB_ERR_NONE)
         res = lora.setRegulatorDCDC();
 
@@ -560,7 +570,8 @@ template <typename T> int16_t LR11x0Interface<T>::trySetStandby()
 template <typename T> void LR11x0Interface<T>::setStandby()
 {
     int16_t err = trySetStandby();
-    assert(err == RADIOLIB_ERR_NONE);
+    if (err != RADIOLIB_ERR_NONE)
+        standbyFailed();
 }
 
 /**
@@ -587,6 +598,12 @@ template <typename T> void LR11x0Interface<T>::configHardwareForSend()
     RadioLibInterface::configHardwareForSend();
 }
 
+template <typename T> int16_t LR11x0Interface<T>::launchTransmit(size_t numbytes)
+{
+    const int16_t err = matchInterleavingTo(lora, numbytes);
+    return err != RADIOLIB_ERR_NONE ? err : RadioLibInterface::launchTransmit(numbytes);
+}
+
 // For power draw measurements, helpful to force radio to stay sleeping
 // #define SLEEP_ONLY
 
@@ -595,6 +612,10 @@ template <typename T> void LR11x0Interface<T>::startReceive()
 #ifdef SLEEP_ONLY
     sleep();
 #else
+    if (holdReceiveForPeer())
+        return; // the peer is transmitting; the end of that starts RX
+    if (!readyToListen())
+        return;
     // An RX accepted by a chip missing part of its setup can look healthy and hear nothing; startReceive() would then
     // clear the rxOffline that retries the recovery
     if (chipSetupIncomplete && !maybeRecoverChipStateLoss()) {
@@ -633,7 +654,7 @@ template <typename T> void LR11x0Interface<T>::startReceive()
     rxArmedContinuous = true; // RADIOLIB_LR11X0_RX_TIMEOUT_INF: continuous
 
     // Must be done AFTER, starting transmit, because startTransmit clears (possibly stale) interrupt pending register bits
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag();
 #endif
 }
@@ -677,7 +698,7 @@ template <typename T> bool LR11x0Interface<T>::resumeRunningReceive()
     // drops them for a frame it read, so a latched RX_DONE now is the next frame's.
     activeReceiveStart = 0; // the frame it timed is done; a preamble now is the next one
     RadioLibInterface::startReceive();
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag(); // an RX_DONE that beat the resume
     return true;
 }
@@ -734,7 +755,7 @@ template <typename T> void LR11x0Interface<T>::rearmReceiveFromTask()
     // The TX_DONE interrupt detached the radio's interrupt. Attach the RX one now, so a frame that ends before the radio
     // thread runs wakes this task to read it, rather than waiting in the chip for the next frame to overwrite it.
     rxArmedBeforeTxDone = true;
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
 }
 
 template <typename T> bool LR11x0Interface<T>::adoptReceiveArmedFromIsr()
@@ -754,7 +775,7 @@ template <typename T> bool LR11x0Interface<T>::adoptReceiveArmedFromIsr()
     }
     RadioLibInterface::startReceive();
     rxArmedContinuous = true; // the task armed a continuous RX
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag(); // an RX_DONE that completed before the interrupt was attached
     return true;
 }
@@ -813,7 +834,7 @@ template <typename T> bool LR11x0Interface<T>::isChannelActive()
     // UM Table 8-8: the timeout bounds the RX that follows a detection, so use one max-length airtime.
     // RadioLib scales it by 30.52 us against a real 31.25, landing ~2% long - not worth pre-compensating.
     const RadioLibTime_t cadRxTimeoutUsec =
-        (RadioLibTime_t)getPacketTime(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader), false) * 1000;
+        (RadioLibTime_t)receiveMaxPacketTimeMsec(meshtastic_Constants_DATA_PAYLOAD_LEN + sizeof(PacketHeader)) * 1000;
     ChannelScanConfig_t cfg = {.cad = {.symNum = symNum,
                                        .detPeak = detPeak,
                                        // PARAM_DEFAULT lands on 10 in RadioLib, which is SWSD003's CAD_DETECT_MIN
@@ -824,7 +845,7 @@ template <typename T> bool LR11x0Interface<T>::isChannelActive()
                                        .irqMask = cadIrqFlags}}; // ignored: startChannelScan() sends irqFlags twice
     int16_t result = trySetStandby();
     if (result == RADIOLIB_ERR_NONE) {
-        result = lora.scanChannel(cfg);
+        result = scanChannelBounded(cfg);
         if (result == RADIOLIB_LORA_DETECTED) {
             // The chip auto-entered RX. Drop the latched CAD verdict so the pin releases and the coming
             // RX_DONE is a clean edge.
@@ -876,7 +897,7 @@ template <typename T> bool LR11x0Interface<T>::resetAGC()
     lora.calibrateImageRejection(getFreq() - 4.0f, getFreq() + 4.0f);
 
     // 5. Re-apply RX boosted gain mode
-    lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    lora.setRxBoostedGainMode(getResolvedPath().rxGain != 0);
 
     // 6. Resume receiving
     startReceive();

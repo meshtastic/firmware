@@ -56,12 +56,12 @@ template <typename T> bool SX128xInterface<T>::init()
     }
 #else
 #if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC) // set not rx or tx mode
-    pinMode(SX128X_RXEN, OUTPUT);
-    digitalWrite(SX128X_RXEN, LOW); // Set low before becoming an output
+    pinMode(rxenPin(SX128X_RXEN), OUTPUT);
+    digitalWrite(rxenPin(SX128X_RXEN), LOW); // Set low before becoming an output
 #endif
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
-    pinMode(SX128X_TXEN, OUTPUT);
-    digitalWrite(SX128X_TXEN, LOW);
+    pinMode(txenPin(SX128X_TXEN), OUTPUT);
+    digitalWrite(txenPin(SX128X_TXEN), LOW);
 #endif
 #endif
 
@@ -81,37 +81,28 @@ template <typename T> bool SX128xInterface<T>::init()
 // recovery of a chip that lost its state.
 template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 {
-    // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
-    // config value, and the recovery path reaches begin() without passing through the params clamp
+    // Recovery reaches begin() without the params path, so convert the resolved path power here.
     limitPower(SX128X_MAX_POWER);
 
     preambleLength = 12; // 12 is the default for this chip, 32 does not RX at all
 
-    int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength);
+    int res = worthStarting() ? lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength) : RADIOLIB_ERR_CHIP_NOT_FOUND;
     // \todo Display actual typename of the adapter, not just `SX128x`
     LOG_INFO("SX128x init result %d", res);
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
         return false;
 
-    if ((config.lora.region != meshtastic_Config_LoRaConfig_RegionCode_LORA_24) && (res == RADIOLIB_ERR_INVALID_FREQUENCY)) {
+    if ((getResolvedPath().region != meshtastic_Config_LoRaConfig_RegionCode_LORA_24) &&
+        (res == RADIOLIB_ERR_INVALID_FREQUENCY)) {
         // Boot-time only: rebooting out of a runtime recovery would reintroduce exactly the crash this
         // recovery path exists to avoid, and would do it while a config save is still pending.
         if (!fromInit) {
             LOG_ERROR("SX128x rejected the frequency during recovery; leaving region alone");
             return false;
         }
-        LOG_WARN("Radio only supports 2.4GHz LoRa. Adjusting Region and rebooting");
-        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_LORA_24;
-        nodeDB->saveToDisk(SEGMENT_CONFIG);
-        delay(2000);
-#if defined(ARCH_ESP32)
-        ESP.restart();
-#elif defined(ARCH_NRF52)
-        nrf52FlashQuiesce(); // reset with the flash layer quiesced, like every other nRF52 reset path
-        NVIC_SystemReset();
-#else
-        LOG_ERROR("FIXME implement reboot for this platform. Skip for now");
-#endif
+        LOG_WARN("Radio only supports 2.4GHz LoRa; deferring region correction to the boot transaction");
+        regionCorrectionPending = true;
+        return false;
     }
 
     LOG_INFO("Frequency set to %f", getFreq());
@@ -120,8 +111,13 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC) && defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC)
     if (res == RADIOLIB_ERR_NONE) {
-        lora.setRfSwitchPins(SX128X_RXEN, SX128X_TXEN);
-        noteRfSwitchPins(SX128X_RXEN, SX128X_TXEN);
+        lora.setRfSwitchPins(rxenPin(SX128X_RXEN), txenPin(SX128X_TXEN));
+        noteRfSwitchPins(rxenPin(SX128X_RXEN), txenPin(SX128X_TXEN));
+    }
+#elif defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC)
+    if (res == RADIOLIB_ERR_NONE) {
+        lora.setRfSwitchPins(rxenPin(SX128X_RXEN), RADIOLIB_NC); // RXEN alone: RadioLib must raise it to listen
+        noteRfSwitchPins(rxenPin(SX128X_RXEN), RADIOLIB_NC);
     }
 #elif ARCH_PORTDUINO
     if (res == RADIOLIB_ERR_NONE && portduino_config.lora_rxen_pin.pin != RADIOLIB_NC &&
@@ -139,6 +135,8 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
         res = lora.setCRC(2);
     }
+    if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX128x re-init failed %s%d", radioLibErr, res);
@@ -160,7 +158,7 @@ template <typename T> int16_t SX128xInterface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setCodingRate(cr, cr != 7); // use long interleaving except if CR is 4/7 which doesn't support it
+    err = programCodingRate(lora);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX128X setCodingRate(%u) %s%d", cr, radioLibErr, err);
         return err;
@@ -285,10 +283,10 @@ template <typename T> int16_t SX128xInterface<T>::trySetStandby()
     }
 #else
 #if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC) // we have RXEN/TXEN control - turn off RX and TX power
-    digitalWrite(SX128X_RXEN, LOW);
+    digitalWrite(rxenPin(SX128X_RXEN), LOW);
 #endif
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
-    digitalWrite(SX128X_TXEN, LOW);
+    digitalWrite(txenPin(SX128X_TXEN), LOW);
 #endif
 #endif
     isReceiving = false; // If we were receiving, not any more
@@ -302,7 +300,8 @@ template <typename T> int16_t SX128xInterface<T>::trySetStandby()
 template <typename T> void SX128xInterface<T>::setStandby()
 {
     int16_t err = trySetStandby();
-    assert(err == RADIOLIB_ERR_NONE);
+    if (err != RADIOLIB_ERR_NONE)
+        standbyFailed();
 }
 
 /**
@@ -331,14 +330,23 @@ template <typename T> void SX128xInterface<T>::configHardwareForSend()
 
 #else
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC) // we have RXEN/TXEN control - turn on TX power / off RX power
-    digitalWrite(SX128X_TXEN, HIGH);
+    digitalWrite(txenPin(SX128X_TXEN), HIGH);
 #endif
 #if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC)
-    digitalWrite(SX128X_RXEN, LOW);
+    digitalWrite(rxenPin(SX128X_RXEN), LOW);
 #endif
 #endif
 
     RadioLibInterface::configHardwareForSend();
+}
+
+template <typename T> int16_t SX128xInterface<T>::launchTransmit(size_t numbytes)
+{
+    const int16_t err = matchInterleavingTo(lora, numbytes);
+    // Debugging only: a refused switch shows in the next command's status byte, which RadioLib drops. Uncomment to log it.
+    // uint8_t irq[2];
+    // LOG_DEBUG("SX128x status before TX: %d", module.SPIreadStream(RADIOLIB_SX128X_CMD_GET_IRQ_STATUS, irq, sizeof(irq)));
+    return err != RADIOLIB_ERR_NONE ? err : RadioLibInterface::launchTransmit(numbytes);
 }
 
 // For power draw measurements, helpful to force radio to stay sleeping
@@ -349,6 +357,10 @@ template <typename T> void SX128xInterface<T>::startReceive()
 #ifdef SLEEP_ONLY
     sleep();
 #else
+    if (holdReceiveForPeer())
+        return; // the peer is transmitting; the end of that starts RX
+    if (!readyToListen())
+        return;
 
 #if ARCH_PORTDUINO
     if (portduino_config.lora_rxen_pin.pin != RADIOLIB_NC) {
@@ -360,10 +372,10 @@ template <typename T> void SX128xInterface<T>::startReceive()
 
 #else
 #if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC) // we have RXEN/TXEN control - turn on RX power / off TX power
-    digitalWrite(SX128X_RXEN, HIGH);
+    digitalWrite(rxenPin(SX128X_RXEN), HIGH);
 #endif
 #if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
-    digitalWrite(SX128X_TXEN, LOW);
+    digitalWrite(txenPin(SX128X_TXEN), LOW);
 #endif
 #endif
 
@@ -387,7 +399,7 @@ template <typename T> void SX128xInterface<T>::startReceive()
     RadioLibInterface::startReceive();
 
     // Must be done AFTER, starting transmit, because startTransmit clears (possibly stale) interrupt pending register bits
-    enableInterrupt(isrRxLevel0);
+    enableInterrupt(isrRxCallback());
     checkRxDoneIrqFlag();
 #endif
 }
@@ -413,7 +425,7 @@ template <typename T> bool SX128xInterface<T>::isChannelActive()
                                        .irqMask = RADIOLIB_IRQ_CAD_DEFAULT_MASK}};
     int16_t result = trySetStandby();
     if (result == RADIOLIB_ERR_NONE) {
-        result = lora.scanChannel(cfg);
+        result = scanChannelBounded(cfg);
         if (result == RADIOLIB_LORA_DETECTED)
             return true;
         if (result != RADIOLIB_CHANNEL_FREE)

@@ -6,6 +6,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "PositionPrecision.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "TransmitHistory.h"
 #include "TypeConversions.h"
@@ -337,8 +338,15 @@ void PositionModule::replyOnPositionChannel(const meshtastic_MeshPacket &req)
     if (!reply)
         return;
 
-    setReplyTo(reply, req);
-    reply->channel = positionChannel; // not the channel the request came in on
+    if (!setReplyTo(reply, req)) {
+        packetPool.release(reply);
+        return;
+    }
+    const PathRef replyPath = radioPathService.pathOfPacket(*reply);
+    // The position channel, if it can be used on the path the request came in on
+    if (!replyPath.valid() || (channels.channelReceivesOnPath(positionChannel, replyPath) &&
+                               radioPathService.bindPacket(reply, replyPath, positionChannel)))
+        reply->channel = positionChannel;
     LOG_INFO("Reply to position request from 0x%08x on position channel %u", getFrom(&req), positionChannel);
     service->sendToMesh(reply);
 }
@@ -397,7 +405,6 @@ bool PositionModule::sendOurPosition()
 {
     bool requestReplies = currentGeneration != radioGeneration;
 
-    // If we changed channels, ask everyone else for their latest info
     uint8_t positionChannel;
     if (findPositionChannel(positionChannel)) {
         sharingOffAnnounced = false; // callers that bypass the runOnce() gate (AdminModule) must re-arm the off notice too

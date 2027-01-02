@@ -15,10 +15,12 @@
 #include "mesh/Default.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
+#include "mesh/RadioPathService.h"
 #include "mesh/Router.h"
 #include "modules/RoutingModule.h"
 #include "mqtt/MQTT.h"
 #include "mqtt/ServiceEnvelope.h"
+#include "support/PoolPacketTest.h"
 
 #include "support/DeterministicRng.h" // rngSeed/rngNext/rngByte/rngRange - shared seeded LCG (fuzz group)
 
@@ -52,10 +54,13 @@ class MockRouter : public Router
   public:
     void enqueueReceivedMessage(meshtastic_MeshPacket *p) override
     {
+        PacketContext ctx;
+        paths_.push_back(packetPool.readPacketContext(p, ctx) ? ctx.path : PathRef{});
         packets_.emplace_back(*p);
         packetPool.release(p);
     }
     std::list<meshtastic_MeshPacket> packets_; // Packets received by the Router.
+    std::list<PathRef> paths_;
 };
 
 // Minimal MeshService needed to receive messages from MQTT for testing PKI channel.
@@ -105,10 +110,12 @@ class MockRoutingModule : public RoutingModule
 {
   public:
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr) override
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                    const RxContext *arrival = nullptr) override
     {
         (void)ackWantsAck;
         (void)relaySource;
+        (void)arrival;
         ackNacks_.emplace_back(err, to, idFrom, chIndex, hopLimit);
     }
     std::list<std::tuple<meshtastic_Routing_Error, NodeNum, PacketId, ChannelIndex, uint8_t>>
@@ -421,6 +428,7 @@ void setUp(void)
         .role = meshtastic_Channel_Role_PRIMARY,
     };
     channelFile.channels_count = 1;
+    radioPathService.reset();
     channels.onConfigChanged();
     owner = meshtastic_User{.id = "!12345678"};
     myNodeInfo = meshtastic_MyNodeInfo{.my_node_num = 0x12345678}; // Match the expected gateway ID in topic
@@ -452,6 +460,261 @@ void tearDown(void)
     delete mockRouter;
     router = mockRouter = NULL;
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+static void configureMqttPathFixture(PathRef &target)
+{
+    radioPathService.reset();
+    memset(&channelFile, 0, sizeof(channelFile));
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    channelFile.channels_count = 2;
+    auto &home = channelFile.channels[0];
+    home = meshtastic_Channel_init_zero;
+    home.index = 0;
+    home.has_settings = true;
+    home.role = meshtastic_Channel_Role_PRIMARY;
+    strncpy(home.settings.name, "test", sizeof(home.settings.name) - 1);
+    home.settings.psk.size = 1;
+    home.settings.psk.bytes[0] = 1;
+    home.settings.uplink_enabled = home.settings.downlink_enabled = true;
+    auto &side = channelFile.channels[1];
+    side = meshtastic_Channel_init_zero;
+    side.index = 1;
+    side.has_settings = true;
+    side.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(side.settings.name, "MediumFast", sizeof(side.settings.name) - 1);
+    side.settings.psk.size = 1;
+    side.settings.psk.bytes[0] = 2;
+    side.settings.uplink_enabled = side.settings.downlink_enabled = true;
+    channels.onConfigChanged();
+
+    // EU_868 LongFast parent (869.525 MHz, SF11) with its SF9 MediumFast sideband on the same frequency.
+    RadioPath paths[2] = {};
+    paths[0].region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    paths[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    paths[0].usePreset = true;
+    paths[0].frequencyMHz = 869.525f;
+    paths[0].bandwidthKHz = 250.0f;
+    paths[0].spreadFactor = 11;
+    paths[0].codingRate = 5;
+    paths[1] = paths[0];
+    paths[1].preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    paths[1].spreadFactor = 9;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 1; // "test" stays on lead path 0
+    masks[1] = 2; // "MediumFast" belongs to its SF9 sideband only
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    target = radioPathService.refFor(1);
+    TEST_ASSERT_TRUE(target.valid());
+    const PathRef placed[2] = {radioPathService.refFor(0), target};
+    radioPathService.noteReceivePlacedPaths(placed, 2);
+}
+
+void test_subscriptionsUseSidebandChannelOwnName(void)
+{
+    PathRef target;
+    configureMqttPathFixture(target);
+    MQTTUnitTest::restart();
+    TEST_ASSERT_TRUE_MESSAGE(pubsub->subscriptions_.count("msh/2/e/MediumFast/+"),
+                             "the MediumFast sideband channel is subscribed under its own name");
+    TEST_ASSERT_TRUE_MESSAGE(pubsub->subscriptions_.count("msh/2/e/test/+"), "the lead path's channel keeps its own topic");
+    TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(1, radioPathService.refFor(0)), "MediumFast is not a member of path 0");
+}
+
+void test_encryptedDownlinkBindsMatchingChannelPath(void)
+{
+    PathRef target;
+    configureMqttPathFixture(target);
+    MQTTUnitTest::restart();
+    TEST_ASSERT_TRUE(channels.channelOnPath(1, target));
+    TEST_ASSERT_FALSE(channels.channelOnPath(1, radioPathService.refFor(0)));
+    const int16_t targetHash = channels.hashForPath(1, target);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16(0, targetHash);
+
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    data.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    data.payload.size = 2;
+    memcpy(data.payload.bytes, "ok", 2);
+    uint8_t plain[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t plainLen = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &data);
+    TEST_ASSERT_GREATER_THAN(0, plainLen);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16_MESSAGE(0, channels.setActiveByIndex(1), "channel 1 key must be usable");
+
+    meshtastic_MeshPacket enc = meshtastic_MeshPacket_init_zero;
+    enc.from = 0xBBBB0002;
+    enc.to = NODENUM_BROADCAST;
+    enc.id = 0x77100001;
+    enc.channel = (uint8_t)targetHash;
+    enc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    enc.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    crypto->encryptPacket(enc.from, enc.id, plainLen, plain);
+    enc.encrypted.size = plainLen;
+    memcpy(enc.encrypted.bytes, plain, plainLen);
+    unitTest->publish(&enc, "!87654321", "MediumFast");
+
+    TEST_ASSERT_EQUAL(1, mockRouter->packets_.size());
+    TEST_ASSERT_TRUE_MESSAGE(mockRouter->paths_.front() == target,
+                             "encrypted downlink must carry the path matching its topic hash");
+}
+
+// An encrypted downlink whose wire hash does not match the topic's authorised channel/path pair is rejected,
+// rather than falling through to another committed channel during authentication.
+void test_encryptedDownlinkRejectsMismatchedPathHash(void)
+{
+    PathRef target;
+    configureMqttPathFixture(target);
+    MQTTUnitTest::restart();
+    const PathRef home = radioPathService.refFor(0);
+    TEST_ASSERT_FALSE_MESSAGE(channels.channelOnPath(1, home), "MediumFast channel must not be a path-0 member");
+    TEST_ASSERT_EQUAL_INT16_MESSAGE(-1, channels.hashForPath(1, home), "no path-0 hash for a sideband-only channel");
+    const int16_t wrongHash = channels.hashFor(1, "NotMediumFast");
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16(0, wrongHash);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(wrongHash, channels.hashForPath(1, target), "fixture needs mismatched path hashes");
+
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    data.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    data.payload.size = 2;
+    memcpy(data.payload.bytes, "no", 2);
+    uint8_t plain[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t plainLen = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &data);
+    TEST_ASSERT_GREATER_THAN(0, plainLen);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16(0, channels.setActiveByIndex(1));
+
+    meshtastic_MeshPacket enc = meshtastic_MeshPacket_init_zero;
+    enc.from = 0xBBBB0002;
+    enc.to = NODENUM_BROADCAST;
+    enc.id = 0x77100002;
+    enc.channel = (uint8_t)wrongHash;
+    enc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    enc.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    crypto->encryptPacket(enc.from, enc.id, plainLen, plain);
+    enc.encrypted.size = plainLen;
+    memcpy(enc.encrypted.bytes, plain, plainLen);
+    unitTest->publish(&enc, "!87654321", "MediumFast");
+
+    TEST_ASSERT_EQUAL_MESSAGE(0, mockRouter->packets_.size(), "mismatched path hash must not authenticate or reach router");
+}
+
+// A decoded downlink on the sideband channel's own topic binds that channel's path, not path 0.
+void test_decodedDownlinkBindsSidebandChannelPath(void)
+{
+    PathRef target;
+    configureMqttPathFixture(target);
+    MQTTUnitTest::restart();
+    meshtastic_MeshPacket d = decoded;
+    unitTest->publish(&d, "!87654321", "MediumFast");
+
+    TEST_ASSERT_EQUAL(1, mockRouter->packets_.size());
+    TEST_ASSERT_TRUE_MESSAGE(mockRouter->paths_.front() == target,
+                             "decoded MediumFast downlink must carry the SF9 sideband path");
+    TEST_ASSERT_EQUAL_UINT8(1, mockRouter->packets_.front().channel);
+}
+
+// A MediumFast encrypted frame on path 0's own topic is rejected: the sideband hash must not cross to home.
+void test_encryptedDownlinkSidebandHashOnHomeTopicRejected(void)
+{
+    PathRef target;
+    configureMqttPathFixture(target);
+    MQTTUnitTest::restart();
+    const int16_t targetHash = channels.hashForPath(1, target);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16(0, targetHash);
+    meshtastic_MeshPacket enc = meshtastic_MeshPacket_init_zero;
+    enc.from = 0xBBBB0002;
+    enc.to = NODENUM_BROADCAST;
+    enc.id = 0x77100003;
+    enc.channel = (uint8_t)targetHash;
+    enc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    enc.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    enc.encrypted.size = 4;
+    memcpy(enc.encrypted.bytes, "side", 4);
+    unitTest->publish(&enc, "!87654321", "test");
+
+    TEST_ASSERT_EQUAL_MESSAGE(0, mockRouter->packets_.size(), "sideband hash on home topic must not bind path 0");
+}
+
+// One blank channel on both paths is LongFast on one and MediumFast on the other. An envelope that says LongFast must not
+// bring in a frame that carries the MediumFast hash.
+void test_encryptedDownlinkBlankChannelNeedsTheNameOfItsPath(void)
+{
+    PathRef target;
+    configureMqttPathFixture(target);
+    MQTTUnitTest::restart(); // waits for the "test" topic, so it comes before the name is blanked
+    channelFile.channels[0].settings.name[0] = '\0';
+    channelFile.channels[1].role = meshtastic_Channel_Role_DISABLED;
+    channels.onConfigChanged();
+    RadioPath paths[2];
+    PathRef refs[2];
+    TEST_ASSERT_EQUAL_UINT8(2, radioPathService.copyPublishedPaths(paths, refs, 2));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 3;
+    channels.applyPathTable(paths, 2, masks, radioPathService.channelRevision());
+    const int16_t sideHash = channels.hashForPath(0, target);
+    TEST_ASSERT_NOT_EQUAL(sideHash, channels.hashForPath(0, refs[0]));
+
+    meshtastic_Data data = meshtastic_Data_init_zero;
+    data.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    data.payload.size = 2;
+    memcpy(data.payload.bytes, "ok", 2);
+    uint8_t plain[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t plainLen = pb_encode_to_bytes(plain, sizeof(plain), &meshtastic_Data_msg, &data);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT16(0, channels.setActiveByIndex(0));
+    meshtastic_MeshPacket enc = meshtastic_MeshPacket_init_zero;
+    enc.from = 0xBBBB0002;
+    enc.to = NODENUM_BROADCAST;
+    enc.id = 0x77100004;
+    enc.channel = (uint8_t)sideHash;
+    enc.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    crypto->encryptPacket(enc.from, enc.id, plainLen, plain);
+    enc.encrypted.size = plainLen;
+    memcpy(enc.encrypted.bytes, plain, plainLen);
+
+    unitTest->publish(&enc, "!87654321", "LongFast");
+    TEST_ASSERT_EQUAL_MESSAGE(0, mockRouter->packets_.size(), "the LongFast name must not carry a MediumFast frame");
+    unitTest->publish(&enc, "!87654321", "MediumFast");
+    TEST_ASSERT_EQUAL_MESSAGE(1, mockRouter->packets_.size(), "under its own name the same frame is accepted");
+    TEST_ASSERT_TRUE(mockRouter->paths_.front() == target);
+
+    // The PKI topic binds a path but no channel, so a channel frame that arrives that way must not decode.
+    meshtastic_MeshPacket *viaPki = packetPool.allocCopy(enc);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(viaPki, target));
+    const DecodeState withoutChannel = perhapsDecode(viaPki);
+    packetPool.release(viaPki);
+    meshtastic_MeshPacket *viaChannel = packetPool.allocCopy(enc);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(viaChannel, target, 0));
+    const DecodeState withChannel = perhapsDecode(viaChannel);
+    packetPool.release(viaChannel);
+    TEST_ASSERT_NOT_EQUAL(static_cast<int>(DecodeState::DECODE_SUCCESS), static_cast<int>(withoutChannel));
+    TEST_ASSERT_EQUAL(static_cast<int>(DecodeState::DECODE_SUCCESS), static_cast<int>(withChannel));
+}
+
+// Uplink uses the channel's own name and the packet's path: MediumFast publishes its topic on SF9,
+// while a path-0 channel publishes the lead path's channel's topic.
+void test_uplinkUsesChannelOwnNameAndPath(void)
+{
+    PathRef target;
+    configureMqttPathFixture(target);
+    MQTTUnitTest::restart();
+    meshtastic_MeshPacket *enc = packetPool.allocCopy(encrypted);
+    TEST_ASSERT_NOT_NULL(enc);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(enc, target, 1));
+    mqtt->onSend(*enc, decoded, 1);
+    packetPool.release(enc);
+    TEST_ASSERT_EQUAL(1, pubsub->published_.size());
+    TEST_ASSERT_EQUAL_STRING("msh/2/e/MediumFast/!12345678", pubsub->published_.front().first.c_str());
+
+    pubsub->published_.clear();
+    meshtastic_MeshPacket *homeEnc = packetPool.allocCopy(encrypted);
+    TEST_ASSERT_NOT_NULL(homeEnc);
+    TEST_ASSERT_TRUE(radioPathService.bindPacket(homeEnc, radioPathService.refFor(0), 0));
+    mqtt->onSend(*homeEnc, decoded, 0);
+    packetPool.release(homeEnc);
+    TEST_ASSERT_EQUAL(1, pubsub->published_.size());
+    TEST_ASSERT_EQUAL_STRING("msh/2/e/test/!12345678", pubsub->published_.front().first.c_str());
+}
+#endif
 
 // Test that the decoded MeshPacket is published when encryption_enabled = false.
 void test_sendDirectlyConnectedDecoded(void)
@@ -812,6 +1075,26 @@ void test_receiveNoVariantFromProxyIsIgnored(void)
     mqtt->onClientProxyReceive(message);
 
     TEST_ASSERT_TRUE(mockRouter->packets_.empty());
+}
+
+// The table a node starts with: a blank primary, then unused slots that are blank too. Every one of them answers to the
+// preset's name, and only the primary is a channel.
+void test_receiveOnDefaultChannelTable(void)
+{
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    channelFile.channels[0].settings.name[0] = '\0';
+    channelFile.channels_count = MAX_NUM_CHANNELS;
+    for (uint8_t i = 1; i < MAX_NUM_CHANNELS; i++) {
+        channelFile.channels[i] = meshtastic_Channel_init_zero;
+        channelFile.channels[i].index = i;
+        channelFile.channels[i].role = meshtastic_Channel_Role_DISABLED;
+    }
+    channels.onConfigChanged();
+
+    unitTest->publish(&decoded, "!87654321", "LongFast");
+
+    TEST_ASSERT_EQUAL_MESSAGE(1, mockRouter->packets_.size(), "a downlink on the default channel must be accepted");
 }
 
 // Packets should be ignored if downlink is not enabled.
@@ -1406,9 +1689,9 @@ void test_routingGateRejectsPkiTopicPacketDecodingOnDownlinkDisabledChannel(void
 
     TEST_ASSERT_EQUAL(2, mockRouter->packets_.size());
     meshtastic_MeshPacket got = mockRouter->packets_.front();
-    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, passesRoutingAuthGate(&got));
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, testPassesRoutingAuthGate(&got));
     got = mockRouter->packets_.back();
-    TEST_ASSERT_EQUAL(RoutingAuthVerdict::ACCEPT, passesRoutingAuthGate(&got));
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::ACCEPT, testPassesRoutingAuthGate(&got));
 }
 
 // A bad signature from a sender whose key we hold normally makes the gate relay the packet as opaque
@@ -1429,7 +1712,7 @@ void test_routingGateRejectsBadlySignedPkiTopicPacketOnDownlinkDisabledChannel(v
 
     TEST_ASSERT_EQUAL(1, mockRouter->packets_.size());
     meshtastic_MeshPacket got = mockRouter->packets_.front();
-    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, passesRoutingAuthGate(&got));
+    TEST_ASSERT_EQUAL(RoutingAuthVerdict::REJECT, testPassesRoutingAuthGate(&got));
 }
 
 // A validly-decoding envelope missing channel_id is rejected before any gate runs.
@@ -1842,12 +2125,22 @@ void setup()
     RUN_TEST(test_noDetectionSensorAppOnDefaultServer);
     RUN_TEST(test_sendQueued);
     RUN_TEST(test_reconnectProxyDoesNotReconnectMqtt);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_MQTT)
+    RUN_TEST(test_subscriptionsUseSidebandChannelOwnName);
+    RUN_TEST(test_encryptedDownlinkBindsMatchingChannelPath);
+    RUN_TEST(test_encryptedDownlinkRejectsMismatchedPathHash);
+    RUN_TEST(test_decodedDownlinkBindsSidebandChannelPath);
+    RUN_TEST(test_encryptedDownlinkSidebandHashOnHomeTopicRejected);
+    RUN_TEST(test_encryptedDownlinkBlankChannelNeedsTheNameOfItsPath);
+    RUN_TEST(test_uplinkUsesChannelOwnNameAndPath);
+#endif
     RUN_TEST(test_receiveEmptyMeshPacket);
     RUN_TEST(test_receiveDecodedProto);
     RUN_TEST(test_receiveDecodedProtoFromProxy);
     RUN_TEST(test_receiveEmptyDataFromProxy);
     RUN_TEST(test_receiveTextVariantFromProxyIsNotReadAsBytes);
     RUN_TEST(test_receiveNoVariantFromProxyIsIgnored);
+    RUN_TEST(test_receiveOnDefaultChannelTable);
     RUN_TEST(test_receiveWithoutChannelDownlink);
     RUN_TEST(test_receiveEncryptedPKITopicToUs);
     RUN_TEST(test_receiveIgnoresOwnPublishedMessages);

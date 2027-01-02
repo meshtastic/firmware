@@ -8,8 +8,11 @@
 #include "LR2021Interface.h"
 #include "MeshRadio.h"
 #include "MeshService.h"
+#include "MultiRadioInterface.h"
 #include "NodeDB.h"
 #include "RF95Interface.h"
+#include "RadioPath.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "SX1262Interface.h"
 #include "SX1268Interface.h"
@@ -381,6 +384,201 @@ extern SPIClass SPI1;
 #endif
 #endif
 
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+bool shouldPrepareRadioPathsAfterDetection(bool correctionOk, bool pathsAlreadyRebuilt, bool rebootScheduled)
+{
+    return correctionOk && !pathsAlreadyRebuilt && !rebootScheduled;
+}
+#endif
+
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+static bool rebuildAndProgramRadioPaths(RadioInterface *rIf, RadioPathRebuildMode mode)
+{
+    if (!radioPathService.rebuildFromSettings(mode)) {
+        LOG_ERROR("Radio path rebuild failed (%s)", mode == RadioPathRebuildMode::LeadOnly ? "lead path" : "listen set");
+        return false;
+    }
+    if (!rIf->reconfigure()) {
+        LOG_ERROR("Radio listen-set program failed");
+        return false;
+    }
+    return true;
+}
+
+bool prepareRadioPathsAfterDetection(RadioInterface *rIf, bool pathsAlreadyRebuilt)
+{
+    if (pathsAlreadyRebuilt || !rIf || radioType != LR2021_RADIO)
+        return true;
+    if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::Full))
+        return true;
+    LOG_ERROR("LR2021 automatic sideband setup failed; using lead path only");
+    if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::LeadOnly)) {
+        LOG_ERROR("LR2021 radio listening on lead path only");
+        return true;
+    }
+    LOG_ERROR("LR2021 lead-path listen setup failed");
+    return false;
+}
+
+bool applyFreshSidebandChannelsAfterDetection()
+{
+    const bool fresh = channels.takeFreshDefaultsPending();
+    if (!fresh || radioType != LR2021_RADIO)
+        return false;
+    AutoSidebandPreset presets[MAX_NUM_CHANNELS];
+    const uint8_t count = radioPathService.automaticSidebandPresets(presets, MAX_NUM_CHANNELS);
+    if (!channels.syncDefaultSidebandChannels(presets, count))
+        return false;
+    channels.onConfigChanged();
+    return true; // saved by the caller, once the radio runs with them
+}
+#endif
+
+[[maybe_unused]] static bool applyDiscoveredRegionCorrection(RadioInterface *rIf, bool identified, bool wideLora,
+                                                             bool supportsSubGhz, bool rebootAfter, bool *pathsRebuilt = nullptr)
+{
+    if (pathsRebuilt)
+        *pathsRebuilt = false;
+    const RadioDiscoveryCorrection correction =
+        radioDiscoveryRegionCorrection(config.lora.region, identified, wideLora, supportsSubGhz);
+    if (!correction.applies)
+        return true;
+    LOG_WARN("Radio region unusable; correcting to %s", getRegion(correction.region)->name);
+    const meshtastic_Config_LoRaConfig previousLora = config.lora;
+    config.lora.region = correction.region;
+    RadioInterface::clampConfigLora(config.lora);
+    initRegion();
+    bool rebuilt = radioPathService.rebuildFromSettings();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool leadOnly = false;
+    if (!rebuilt && radioType == LR2021_RADIO) {
+        LOG_ERROR("Region correction listen-set rebuild failed; retrying lead path only");
+        rebuilt = radioPathService.rebuildFromSettings(RadioPathRebuildMode::LeadOnly);
+        leadOnly = rebuilt;
+    }
+#endif
+    if (!rebuilt) {
+        LOG_ERROR("Region correction rebuild failed; keeping region");
+        config.lora = previousLora;
+        initRegion();
+        return false;
+    }
+    if (nodeDB) {
+        nodeDB->saveToDisk(SEGMENT_CONFIG);
+        nodeDB->refreshCommittedLoraSlot();
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+        nodeDB->noteCommittedLoraSettings();
+#endif
+    }
+    if (rebootAfter) {
+        if (pathsRebuilt)
+            *pathsRebuilt = true;
+        rebootAtMsec = Time::timerEndsAtMillis(5000);
+        return true;
+    }
+    if (rIf && !rIf->reconfigure()) {
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+        if (radioType == LR2021_RADIO && !leadOnly) {
+            LOG_ERROR("Region correction listen-set program failed; retrying lead path only");
+            if (rebuildAndProgramRadioPaths(rIf, RadioPathRebuildMode::LeadOnly)) {
+                if (pathsRebuilt)
+                    *pathsRebuilt = true;
+                return true;
+            }
+        }
+#endif
+        LOG_WARN("Reconfigure failed, rebooting");
+        if (screen) {
+            screen->showSimpleBanner("Rebooting...");
+        }
+        rebootAtMsec = Time::timerEndsAtMillis(5000);
+        return false;
+    }
+    if (pathsRebuilt)
+        *pathsRebuilt = true;
+    return true;
+}
+
+#if MESHTASTIC_MAX_RADIOS > 1 && defined(LORA1_CS)
+/// Radio 1's drivers, in the order initLoRa() tries them on radio 0. The region doesn't matter here: a path decides.
+static std::unique_ptr<RadioInterface> makeRadio1(uint8_t attempt)
+{
+    RadioLibInterface *const radio0 = RadioLibInterface::instance;
+    LockingArduinoHal *const hal = static_cast<LockingArduinoHal *>(RadioLibHAL);
+    if (!radio0 || !hal)
+        return nullptr;
+    // The last driver may have left these as outputs, and the next module may drive them itself
+    for (uint32_t pin : {(uint32_t)LORA1_RXEN, (uint32_t)LORA1_TXEN})
+        if (pin != RADIOLIB_NC)
+            pinMode(pin, INPUT);
+
+    std::unique_ptr<RadioLibInterface> radio;
+    const char *name = "";
+    uint8_t n = 0;
+    RadioLibInterface::buildingRadio1 = true;
+#if defined(USE_SX1262) && RADIOLIB_EXCLUDE_SX126X != 1
+#ifdef SX126X_DIO3_TCXO_VOLTAGE
+    if (attempt == n++) {
+        auto sx = std::unique_ptr<SX1262Interface>(new SX1262Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        sx->setTCXOVoltage(SX126X_DIO3_TCXO_VOLTAGE);
+        radio = std::move(sx);
+        name = "SX1262 with TCXO";
+    }
+#endif
+    if (attempt == n++) {
+        radio.reset(new SX1262Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "SX1262";
+    }
+#endif
+#if defined(USE_SX1268) && RADIOLIB_EXCLUDE_SX126X != 1
+#ifdef SX126X_DIO3_TCXO_VOLTAGE
+    if (attempt == n++) {
+        auto sx = std::unique_ptr<SX1268Interface>(new SX1268Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        sx->setTCXOVoltage(SX126X_DIO3_TCXO_VOLTAGE);
+        radio = std::move(sx);
+        name = "SX1268 with TCXO";
+    }
+#endif
+    if (attempt == n++) {
+        radio.reset(new SX1268Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "SX1268";
+    }
+#endif
+#if defined(USE_LLCC68) && RADIOLIB_EXCLUDE_SX126X != 1
+    if (attempt == n++) {
+        radio.reset(new LLCC68Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "LLCC68";
+    }
+#endif
+#if defined(USE_LR1121) && RADIOLIB_EXCLUDE_LR11X0 != 1
+    if (attempt == n++) {
+        radio.reset(new LR1121Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "LR1121";
+    }
+#endif
+#if defined(USE_LR2021) && RADIOLIB_EXCLUDE_LR2021 != 1
+    if (attempt == n++) {
+        radio.reset(new LR2021Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "LR2021";
+    }
+#endif
+#if defined(USE_SX1280) && RADIOLIB_EXCLUDE_SX128X != 1
+    if (attempt == n++) {
+        radio.reset(new SX1280Interface(hal, LORA1_CS, LORA1_IRQ, LORA1_RESET, LORA1_BUSY));
+        name = "SX1280";
+    }
+#endif
+    RadioLibInterface::buildingRadio1 = false;
+    if (!radio)
+        return nullptr;
+    LOG_INFO("Radio 1: try %s", name);
+    // They only take turns while both are on one band. Cleared again if this driver is dropped.
+    radio->setTransmitPeer(radio0, false);
+    radio0->setTransmitPeer(radio.get(), false);
+    return radio;
+}
+#endif
+
 std::unique_ptr<RadioInterface> initLoRa()
 {
     std::unique_ptr<RadioInterface> rIf = nullptr;
@@ -457,6 +655,15 @@ std::unique_ptr<RadioInterface> initLoRa()
 
     if (!rIf->init()) {
         LOG_WARN("No %s radio", portduino_config.loraModules[portduino_config.lora_module].c_str());
+        if (rIf->regionCorrectionRequired()) {
+            const RadioDiscoveryCorrection correction = radioDiscoveryRegionCorrection(config.lora.region, true, true, false);
+            if (correction.applies) {
+                if (!applyDiscoveredRegionCorrection(rIf.get(), true, true, false, true))
+                    LOG_ERROR("Region correction rebuild failed");
+                rIf = nullptr;
+                return nullptr;
+            }
+        }
         rIf = nullptr;
         exit(EXIT_FAILURE);
     } else {
@@ -657,7 +864,10 @@ std::unique_ptr<RadioInterface> initLoRa()
     if (!rIf) {
         rIf = std::unique_ptr<SX1280Interface>(new SX1280Interface(loraHal, SX128X_CS, SX128X_DIO1, SX128X_RESET, SX128X_BUSY));
         if (!rIf->init()) {
+            const bool needsWideLora = rIf->regionCorrectionRequired();
             LOG_WARN("No SX1280 radio");
+            if (needsWideLora && !applyDiscoveredRegionCorrection(rIf.get(), true, true, false, true))
+                LOG_ERROR("Wide-LoRa region correction rebuild failed");
             rIf = nullptr;
         } else {
             LOG_INFO("SX1280 init success");
@@ -666,6 +876,14 @@ std::unique_ptr<RadioInterface> initLoRa()
     }
 #endif
 
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool freshSidebands = false;
+    if (rIf && radioType == LR2021_RADIO)
+        freshSidebands = applyFreshSidebandChannelsAfterDetection();
+    else
+        (void)channels.takeFreshDefaultsPending();
+#endif
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
     // check if the radio chip matches the selected region
     if ((config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) && rIf && (!rIf->wideLora())) {
         LOG_WARN("LoRa chip does not support 2.4GHz. Revert to unset");
@@ -680,6 +898,36 @@ std::unique_ptr<RadioInterface> initLoRa()
             rebootAtMsec = Time::timerEndsAtMillis(5000);
         }
     }
+#else
+    // check if the radio chip matches the selected region after successful identification
+    bool pathsRebuilt = false;
+    const bool correctionOk = applyDiscoveredRegionCorrection(rIf.get(), rIf != nullptr, rIf && rIf->wideLora(),
+                                                              rIf && rIf->supportsSubGhz(), false, &pathsRebuilt);
+    if (!correctionOk) {
+        LOG_ERROR("Region correction failed; radio disabled, region unsaved");
+        if (rIf)
+            rIf->disable();
+    }
+#endif
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (rIf && radioType == LR2021_RADIO &&
+        shouldPrepareRadioPathsAfterDetection(correctionOk, pathsRebuilt, rebootAtMsec != 0)) {
+        if (!prepareRadioPathsAfterDetection(rIf.get(), pathsRebuilt)) {
+            LOG_ERROR("Radio path setup failed after detection; radio disabled");
+            rIf->disable();
+            freshSidebands = false;
+        }
+    }
+    if (freshSidebands && correctionOk && nodeDB)
+        nodeDB->saveToDisk(SEGMENT_CHANNELS);
+#endif
+#if MESHTASTIC_MAX_RADIOS > 1 && defined(LORA1_CS)
+    if (rIf && !rIf->isDisabled()) {
+        auto both = std::unique_ptr<MultiRadioInterface>(new MultiRadioInterface(std::move(rIf), makeRadio1));
+        both->startOthers();
+        return both;
+    }
+#endif
     return rIf;
 }
 
@@ -803,9 +1051,11 @@ void getRegionPresetMap(meshtastic_LoRaRegionPresetMap &map)
 /**
  * Get duty cycle for current region. EU_866: 10% for routers, 2.5% for mobile.
  */
-float getEffectiveDutyCycle()
+float getEffectiveDutyCycle(const RegionInfo *region)
 {
-    if (myRegion->code == meshtastic_Config_LoRaConfig_RegionCode_EU_866) {
+    if (!region)
+        return 100.0f;
+    if (region->code == meshtastic_Config_LoRaConfig_RegionCode_EU_866) {
         if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
             config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
             return 10.0f;
@@ -814,7 +1064,24 @@ float getEffectiveDutyCycle()
         }
     }
     // For all other regions, return the standard duty cycle
-    return myRegion->dutyCycle;
+    return region->dutyCycle;
+}
+
+float getEffectiveDutyCycle()
+{
+    // Conservative shared window: the strictest limit across the committed region and every active path.
+    return std::min(getEffectiveDutyCycle(myRegion), radioPathService.activeDutyCycleLimit());
+}
+
+float getEffectiveDutyCycle(const RadioPath *path)
+{
+    float limit = getEffectiveDutyCycle();
+    if (path) {
+        const RegionInfo *region = getRegion(path->region);
+        if (region && region->code == path->region)
+            limit = std::min(limit, getEffectiveDutyCycle(region));
+    }
+    return limit;
 }
 
 uint32_t RadioInterface::getPacketTime(const meshtastic_MeshPacket *p, bool received)
@@ -840,7 +1107,7 @@ uint32_t RadioInterface::computeTimeOnAirMsec(uint32_t pl) const
     bool headDisable = false; // we currently always use the header
     float tSym = (1 << sf) / bandwidthHz;
 
-    bool lowDataOptEn = tSym > 16e-3 ? true : false; // Needed if symbol time is >16ms
+    bool lowDataOptEn = radioPathLdroEnabled(sf, bw); // symbol time > 16 ms
 
     float tPreamble = (preambleLength + 4.25f) * tSym;
     // Semtech AN1200.13: whole 4-bit blocks first, then cr (the 4/cr denominator) coded symbols per block.
@@ -858,18 +1125,37 @@ uint32_t RadioInterface::getRetransmissionMsec(const meshtastic_MeshPacket *p)
     size_t numbytes = p->which_payload_variant == meshtastic_MeshPacket_decoded_tag
                           ? pb_encode_to_bytes(bytes, sizeof(bytes), &meshtastic_Data_msg, &p->decoded)
                           : p->encrypted.size + MESHTASTIC_HEADER_LENGTH;
-    uint32_t packetAirtime = getPacketTime(numbytes + sizeof(PacketHeader));
+    RadioPath attempt;
+    bool haveAttempt = false;
+    PacketContext ctx;
+    const PacketContextLookup lookup = packetPool.lookupPacketContext(p, ctx);
+    if (lookup == PacketContextLookup::NotPool)
+        LOG_ERROR("Retry timing: non-pool packet");
+    else if (!radioPathService.singlePath() && lookup == PacketContextLookup::Present && ctx.path.valid() &&
+             radioPathService.resolve(ctx.path, attempt))
+        haveAttempt = true;
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    if (!haveAttempt && !radioPathService.singlePath() && radioPathService.resolve(radioPathService.leadPath(), attempt))
+        haveAttempt = true;
+#endif
+    uint32_t packetAirtime = haveAttempt ? radioPathTimeOnAirMsec(attempt, (uint32_t)(numbytes + sizeof(PacketHeader)))
+                                         : getPacketTime((uint32_t)(numbytes + sizeof(PacketHeader)));
+    uint32_t slotMs = haveAttempt ? slotTimeForPath(attempt) : slotTimeMsec;
     // Make sure enough time has elapsed for this packet to be sent and an ACK is received.
-    // LOG_DEBUG("Waiting for flooding message with airtime %d and slotTime is %d", packetAirtime, slotTimeMsec);
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // Assuming we pick max. of CWsize and there will be a client with SNR at half the range
-    return 2 * packetAirtime + (pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2))) * slotTimeMsec +
+    return 2 * packetAirtime + (pow_of_2(CWsize) + 2 * CWmax + pow_of_2(int((CWmax + CWmin) / 2))) * slotMs +
            PROCESSING_TIME_MSEC;
 }
 
 /** The delay to use when we want to send something */
-uint32_t RadioInterface::getTxDelayMsec()
+uint32_t RadioInterface::getTxDelayMsec(const meshtastic_MeshPacket *p)
+{
+    return getTxDelayMsec(slotTimeForPacket(p));
+}
+
+uint32_t RadioInterface::getTxDelayMsec(uint32_t slotMsec)
 {
     /** We wait a random multiple of 'slotTimes' (see definition in header file) in order to avoid collisions.
     The pool to take a random multiple from is the contention window (CW), which size depends on the
@@ -877,7 +1163,7 @@ uint32_t RadioInterface::getTxDelayMsec()
     float channelUtil = airTime->channelUtilizationPercent();
     uint8_t CWsize = map(channelUtil, 0, 100, CWmin, CWmax);
     // LOG_DEBUG("Current channel utilization is %f so setting CWsize to %d", channelUtil, CWsize);
-    return random(0, pow_of_2(CWsize)) * slotTimeMsec;
+    return random(0, pow_of_2(CWsize)) * slotMsec;
 }
 
 /** The CW size to use when calculating SNR_based delays */
@@ -893,11 +1179,16 @@ uint8_t RadioInterface::getCWsize(float snr)
 }
 
 /** The worst-case SNR_based packet delay */
-uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr)
+uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr, const meshtastic_MeshPacket *p)
+{
+    return getTxDelayMsecWeightedWorst(snr, slotTimeForPacket(p));
+}
+
+uint32_t RadioInterface::getTxDelayMsecWeightedWorst(float snr, uint32_t slotMsec)
 {
     uint8_t CWsize = getCWsize(snr);
-    // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-    return (2 * CWmax * slotTimeMsec) + pow_of_2(CWsize) * slotTimeMsec;
+    // offset the maximum delay for routers: (2 * CWmax * slotMsec)
+    return (2 * CWmax * slotMsec) + pow_of_2(CWsize) * slotMsec;
 }
 
 /** Returns true if we should rebroadcast early like a ROUTER */
@@ -929,6 +1220,11 @@ bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
 /** The delay to use when we want to flood a message */
 uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
 {
+    return getTxDelayMsecWeighted(p, slotTimeForPacket(p));
+}
+
+uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p, uint32_t slotMsec)
+{
     //  high SNR = large CW size (Long Delay)
     //  low SNR = small CW size (Short Delay)
     float snr = p->rx_snr;
@@ -936,11 +1232,11 @@ uint32_t RadioInterface::getTxDelayMsecWeighted(meshtastic_MeshPacket *p)
     uint8_t CWsize = getCWsize(snr);
     // LOG_DEBUG("rx_snr of %f so setting CWsize to:%d", snr, CWsize);
     if (shouldRebroadcastEarlyLikeRouter(p)) {
-        delay = random(0, 2 * CWsize) * slotTimeMsec;
+        delay = random(0, 2 * CWsize) * slotMsec;
         LOG_DEBUG_RADIO("rx_snr in packet. Router: tx delay:%d", delay);
     } else {
-        // offset the maximum delay for routers: (2 * CWmax * slotTimeMsec)
-        delay = (2 * CWmax * slotTimeMsec) + random(0, pow_of_2(CWsize)) * slotTimeMsec;
+        // offset the maximum delay for routers: (2 * CWmax * slotMsec)
+        delay = (2 * CWmax * slotMsec) + random(0, pow_of_2(CWsize)) * slotMsec;
         LOG_DEBUG_RADIO("rx_snr in packet. Tx delay:%d", delay);
     }
 
@@ -1120,17 +1416,90 @@ bool isRadioPin(uint32_t pin)
     return RadioInterface::active && RadioInterface::active->usesPin(pin);
 }
 
+static meshtastic_Config_LoRaConfig_RegionCode regulatoryPinCode();
+
 bool RadioInterface::reconfigure()
 {
-    applyModemConfig();
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    if (pathOverridePending) {
+        pathOverridePending = false;
+        applyPathSnapshot(pendingPath, pendingPathRef);
+        return true;
+    }
+#endif
+    return applyHomePath();
+}
+
+bool RadioInterface::applyHomePath()
+{
+#if MESHTASTIC_MAX_RADIOS > 1
+    if (radioIndex != 0) {
+        const PathRef home = radioPathService.homePath(radioIndex);
+        RadioPath path;
+        if (!radioPathService.resolve(home, path)) {
+            LOG_ERROR("Radio %u has no path to listen on", (unsigned)radioIndex);
+            return false;
+        }
+        applyPathSnapshot(path, home);
+        LOG_INFO("Radio %u: path %u, %.3f MHz, %.1f kHz, SF%u, pwr %d", (unsigned)radioIndex, (unsigned)home.id,
+                 (double)path.frequencyMHz, (double)path.bandwidthKHz, (unsigned)path.spreadFactor, (int)path.power);
+        return true;
+    }
+#endif
+    return applyModemConfig();
+}
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+bool RadioInterface::reconfigureWithPath(const RadioPath &path, const PathRef &pathRef)
+{
+    const RadioPathIssue issue =
+        validateRadioPathForHardware(path, devicestate.owner.is_licensed, wideLora(), supportsSubGhz(), regulatoryPinCode());
+    if (issue != RadioPathIssue::None) {
+        LOG_WARN("Reject RF path, issue %u", (unsigned)issue);
+        return false;
+    }
+    pendingPath = path;
+    pendingPathRef = pathRef;
+    pathOverridePending = true;
+    const bool ok = reconfigure();
+    pathOverridePending = false;
+    pendingPathRef = PathRef{};
+    return ok;
+}
+#endif
+
+bool RadioInterface::refreshAppliedPath()
+{
+    const PathRef ref = radioPathService.leadPath();
+    RadioPath path;
+    if (!radioPathService.resolve(ref, path))
+        return false;
+    applyPathSnapshot(path, ref);
     return true;
+}
+
+void RadioInterface::applyPathSnapshot(const RadioPath &path, const PathRef &pathRef)
+{
+    resolvedPath = path;
+    appliedPath = pathRef;
+    appliedDetector = 0;
+    syncWord = path.syncWord;
+    bw = path.bandwidthKHz;
+    sf = path.spreadFactor;
+    cr = path.codingRate;
+    power = path.power;
+    preambleLength = path.preambleLength;
+    const uint32_t channel_num = path.slot == RADIO_PATH_SLOT_OVERRIDE ? (uint32_t)-1 : path.slot;
+    saveChannelNum(channel_num);
+    saveFreq(path.frequencyMHz);
+    slotTimeMsec = computeSlotTimeMsec();
+    preambleTimeMsec = preambleLength * (pow_of_2(sf) / bw);
 }
 
 bool RadioInterface::init()
 {
     LOG_INFO("Start meshradio init");
 
-    configChangedObserver.observe(&service->configChanged);
     preflightSleepObserver.observe(&preflightSleep);
     notifyDeepSleepObserver.observe(&notifyDeepSleep);
 
@@ -1138,31 +1507,13 @@ bool RadioInterface::init()
     // radioIf.setThisAddress(nodeDB->getNodeNum()); // Note: we must do this here, because the nodenum isn't inited at
     // constructor time.
 
-    applyModemConfig();
-
-    return true;
+    return applyHomePath();
 }
 
 int RadioInterface::notifyDeepSleepCb(void *unused)
 {
     sleep();
     return 0;
-}
-
-/** hash a string into an integer
- *
- * djb2 by Dan Bernstein.
- * http://www.cse.yorku.ca/~oz/hash.html
- */
-uint32_t hash(const char *str)
-{
-    uint32_t hash = 5381;
-    int c;
-
-    while ((c = *str++) != 0)
-        hash = ((hash << 5) + hash) + (unsigned char)c; /* hash * 33 + c */
-
-    return hash;
 }
 
 /**
@@ -1221,17 +1572,7 @@ static void sendErrorNotification(const char *msg, meshtastic_ClientNotification
 const RegionInfo *RadioInterface::regionSwapForPreset(meshtastic_Config_LoRaConfig_RegionCode currentRegion,
                                                       meshtastic_Config_LoRaConfig_ModemPreset preset)
 {
-    if (!isSwappableEuRegion(currentRegion))
-        return nullptr;
-
-    for (auto code : SWAPPABLE_EU_REGIONS) {
-        if (code == currentRegion)
-            continue;
-        const RegionInfo *sibling = getRegion(code);
-        if (sibling->supportsPreset(preset))
-            return sibling;
-    }
-    return nullptr;
+    return radioPathRegionSwapForPreset(currentRegion, preset);
 }
 
 /**
@@ -1303,11 +1644,109 @@ bool RadioInterface::validateConfigRegion(const meshtastic_Config_LoRaConfig &lo
     return false;
 }
 
-/**
- * Internal helper: check or clamp a LoRa config against its region.
- * When clamp==false, returns false on first error (pure validation).
- * When clamp==true, fixes invalid settings in-place and returns true.
- */
+static meshtastic_Config_LoRaConfig_RegionCode regulatoryPinCode()
+{
+#ifdef REGULATORY_LORA_REGIONCODE
+    return REGULATORY_LORA_REGIONCODE;
+#else
+    return meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+#endif
+}
+
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+static RadioPathResolveOptions radioPathResolveOptions()
+{
+    RadioPathResolveOptions options;
+    options.licensed = devicestate.owner.is_licensed;
+    options.regulatoryPin = regulatoryPinCode();
+    return options;
+}
+
+static const char *rawPrimaryChannelName()
+{
+    return channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
+}
+
+static void reportRadioPathIssues(const RadioPathResolution &res)
+{
+    char err_string[160];
+    for (uint8_t i = 0; i < res.issueCount; i++) {
+        const RadioPathIssueRecord &rec = res.issues[i];
+        const RegionInfo *region = getRegion(rec.region);
+        const char *presetName = DisplayFormatters::getModemPresetDisplayName(rec.preset, false, true);
+        switch (rec.code) {
+        case RadioPathIssue::PresetRegionSwap: {
+            const RegionInfo *swapRegion = getRegion(rec.swapRegion);
+            snprintf(err_string, sizeof(err_string), "Preset %s swaps region %s to %s", presetName, region->name,
+                     swapRegion->name);
+#if RADIO_DEBUG
+            LOG_INFO("%s", err_string);
+#endif
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_REGION_SWAP,
+                                  meshtastic_LogRecord_Level_INFO);
+            break;
+        }
+        case RadioPathIssue::PresetInvalidForRegion: {
+            const char *defaultName = DisplayFormatters::getModemPresetDisplayName(region->getDefaultPreset(), false, true);
+            snprintf(err_string, sizeof(err_string), "Preset %s invalid for %s, using %s", presetName, region->name, defaultName);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
+            break;
+        }
+        case RadioPathIssue::BandwidthExceedsRegion:
+            snprintf(err_string, sizeof(err_string), "%s span %.0fkHz < requested %.0fkHz", region->name, rec.spanKHz,
+                     rec.bandwidthKHz);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION);
+            break;
+        case RadioPathIssue::ChannelNumberInvalid:
+            snprintf(err_string, sizeof(err_string), "Channel number %u invalid for %s, max is %u", rec.slot, region->name,
+                     rec.maxSlots);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID);
+            break;
+        case RadioPathIssue::RegionUnrecognized:
+            snprintf(err_string, sizeof(err_string), "Region code %d is not recognized", rec.region);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_REGION_UNRECOGNIZED);
+            break;
+        case RadioPathIssue::RegionRequiresLicense:
+            snprintf(err_string, sizeof(err_string), "Region %s requires licensed mode", region->name);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_REGION_REQUIRES_LICENSE);
+            break;
+        case RadioPathIssue::RadioUnsupported:
+            snprintf(err_string, sizeof(err_string), "Region %s is not supported by this radio", region->name);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_REGION_UNSUPPORTED_BY_RADIO);
+            break;
+        case RadioPathIssue::OverrideFrequencyOutOfBand:
+            snprintf(err_string, sizeof(err_string), "Override frequency is outside the %s band", region->name);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID);
+            break;
+        case RadioPathIssue::InvalidModulation:
+            snprintf(err_string, sizeof(err_string), "Invalid modulation parameters for %s", region->name);
+            LOG_ERROR("%s", err_string);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
+            break;
+        default:
+            break;
+        }
+    }
+}
+#endif
+
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+// One path: check the settings in place, without building a resolution with its list of issues
 bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraConfig, bool clamp)
 {
     char err_string[160];
@@ -1436,6 +1875,29 @@ bool RadioInterface::validateConfigLora(const meshtastic_Config_LoRaConfig &lora
     auto copy = loraConfig;
     return checkOrClampConfigLora(copy, false);
 }
+#else
+/** Internal helper: validate or clamp a LoRa config against its region; clamp emits diagnostics. */
+bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraConfig, bool clamp)
+{
+    RadioPathResolution res;
+    const bool ok = resolveRadioPath(loraConfig, rawPrimaryChannelName(), radioPathResolveOptions(), clamp, res);
+    if (!clamp)
+        return ok;
+    reportRadioPathIssues(res);
+    if (!ok)
+        return false;
+    loraConfig = res.canonical;
+    uses_default_frequency_slot = res.usesDefaultFrequencySlot;
+    uses_custom_channel_name = res.customChannelName;
+    return true;
+}
+
+bool RadioInterface::validateConfigLora(const meshtastic_Config_LoRaConfig &loraConfig)
+{
+    RadioPathResolution res;
+    return resolveRadioPath(loraConfig, "", radioPathResolveOptions(), false, res);
+}
+#endif
 
 void RadioInterface::clampConfigLora(meshtastic_Config_LoRaConfig &loraConfig)
 {
@@ -1444,44 +1906,20 @@ void RadioInterface::clampConfigLora(meshtastic_Config_LoRaConfig &loraConfig)
 
 uint32_t RadioInterface::frequencySlotCount(const meshtastic_Config_LoRaConfig &loraConfig)
 {
-    const RegionInfo *region = getRegion(loraConfig.region);
-    // UNSET is no band: its table span is a placeholder, and unknown codes resolve to it too
-    if (region->code == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
-        return 0;
-    float bwKHz = loraConfig.use_preset ? modemPresetToBwKHz(loraConfig.modem_preset, region->wideLora)
-                                        : clampBandwidthKHz(bwCodeToKHz(loraConfig.bandwidth));
-    const float edges = region->profile->spacing + (region->profile->padding * 2); // in MHz
-    // A custom bandwidth wider than the region runs at the region default, as checkOrClampConfigLora() clamps it
-    if (!loraConfig.use_preset && (region->freqEnd - region->freqStart) < edges + (bwKHz / 1000))
-        bwKHz = bwCodeToKHz(bwKHzToCode(modemPresetToBwKHz(region->getDefaultPreset(), region->wideLora)));
-    // Same arithmetic as applyModemConfig(), so a slot checked here is a slot the radio can tune
-    return round((region->freqEnd - region->freqStart + region->profile->spacing) / (edges + (bwKHz / 1000)));
+    return radioPathFrequencySlotCount(loraConfig, radioPathEffectiveRegion(loraConfig, regulatoryPinCode()));
 }
 
 uint32_t RadioInterface::resolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraConfig, const char *channelName)
 {
-    const RegionInfo *region = getRegion(loraConfig.region);
-    const uint32_t numFreqSlots = frequencySlotCount(loraConfig);
-    if (loraConfig.channel_num > 0 && loraConfig.channel_num <= numFreqSlots)
-        return loraConfig.channel_num;
-    if (region->overrideSlot > 0 && (uint32_t)region->overrideSlot <= numFreqSlots)
-        return region->overrideSlot;
-    if (!numFreqSlots) // UNSET/degenerate region, and % 0 is a SIGFPE
-        return 1;
-
-    // A blank name is the default channel, which Channels::getName() spells as the preset name
-    const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
-    if (!channelName || !*channelName)
-        channelName = presetName;
-    const char *hashOf = (region->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) ? presetName : channelName;
-    return (hash(hashOf) % numFreqSlots) + 1; // hash slots are 0-based, channel_num is 1-based
+    return radioPathResolveFrequencySlot(loraConfig, channelName, radioPathEffectiveRegion(loraConfig, regulatoryPinCode()));
 }
 
 /**
  * Pull our channel settings etc... from protobufs to the dumb interface settings
  * Note: this must be given only settings which have been validated or clamped!
  */
-void RadioInterface::applyModemConfig()
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+bool RadioInterface::applyModemConfig()
 {
     // Set up default configuration
     // No Sync Words in LORA mode
@@ -1569,6 +2007,25 @@ void RadioInterface::applyModemConfig()
             preambleLengthDefault; // 8 is default, but we use longer to increase the amount of sleep time when receiving
     }
 
+    // What the drivers read, for the one path there is
+    resolvedPath.region = newRegion->code;
+    resolvedPath.preset = loraConfig.modem_preset;
+    resolvedPath.usePreset = loraConfig.use_preset;
+    resolvedPath.frequencyMHz = getFreq();
+    resolvedPath.frequencyOffsetMHz = loraConfig.frequency_offset;
+    resolvedPath.bandwidthKHz = bw;
+    resolvedPath.spreadFactor = sf;
+    resolvedPath.codingRate = cr;
+    resolvedPath.power = power;
+    resolvedPath.rxGain = loraConfig.sx126x_rx_boosted_gain;
+    resolvedPath.fem = (uint8_t)loraConfig.fem_lna_mode;
+    resolvedPath.preambleLength = preambleLength;
+    resolvedPath.slot = loraConfig.override_frequency ? RADIO_PATH_SLOT_OVERRIDE : channel_num;
+    resolvedPath.flags = RADIO_PATH_FLAG_EXPLICIT_HEADER | RADIO_PATH_FLAG_CRC;
+    if (radioPathLdroEnabled(sf, bw))
+        resolvedPath.flags |= RADIO_PATH_FLAG_LDRO;
+    if (newRegion->wideLora)
+        resolvedPath.flags |= RADIO_PATH_FLAG_WIDE_LORA;
     slotTimeMsec = computeSlotTimeMsec();
     preambleTimeMsec = preambleLength * (pow_of_2(sf) / bw);
 
@@ -1586,7 +2043,46 @@ void RadioInterface::applyModemConfig()
     LOG_INFO("channel_num: %d", channel_num + 1);
     LOG_INFO("frequency: %f", getFreq());
     LOG_INFO("Slot time: %u msec, preamble time: %u msec", slotTimeMsec, preambleTimeMsec);
+    return true;
 } // end of applyModemConfig
+#else
+bool RadioInterface::applyModemConfig()
+{
+    meshtastic_Config_LoRaConfig &loraConfig = config.lora;
+    RadioPathResolution res;
+    RadioPathResolveOptions options = radioPathResolveOptions();
+    options.ownSettings = true;
+    if (!resolveRadioPath(loraConfig, rawPrimaryChannelName(), options, true, res)) {
+        LOG_ERROR("Invalid LoRa config: no RF path");
+        return false;
+    }
+    applyPathSnapshot(res.path, radioPathService.leadPath());
+    const RadioPath &path = resolvedPath;
+    uses_default_frequency_slot = res.usesDefaultFrequencySlot;
+    uses_custom_channel_name = res.customChannelName;
+    const uint32_t channel_num = path.slot == RADIO_PATH_SLOT_OVERRIDE ? (uint32_t)-1 : path.slot;
+
+    const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
+    const char *rawPrimary = rawPrimaryChannelName();
+    const char *channelName = (rawPrimary && *rawPrimary) ? rawPrimary : presetName;
+    const RegionInfo *pathRegion = getRegion(path.region);
+    const uint32_t numFreqSlots = radioPathFrequencySlotCount(loraConfig, pathRegion);
+    LOG_INFO("Radio freq=%.3f, offset=%.3f", path.frequencyMHz - path.frequencyOffsetMHz, path.frequencyOffsetMHz);
+    LOG_INFO("Set radio: %s/%s preset %u ch %d pwr %d", pathRegion->name, channelName, path.preset, channel_num, power);
+    LOG_INFO("newRegion->freqStart -> newRegion->freqEnd: %f -> %f (%f MHz)", pathRegion->freqStart, pathRegion->freqEnd,
+             pathRegion->freqEnd - pathRegion->freqStart);
+    LOG_INFO("numFreqSlots: %u x %.3fkHz", numFreqSlots, bw);
+    if (pathRegion->overrideSlot > 0) {
+        LOG_INFO("Region explicit override slot: %d", pathRegion->overrideSlot);
+    } else if (pathRegion->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) {
+        LOG_INFO("Use region preset name hash for slot");
+    }
+    LOG_INFO("channel_num: %d", channel_num + 1);
+    LOG_INFO("frequency: %f", getFreq());
+    LOG_INFO("Slot time: %u msec, preamble time: %u msec", slotTimeMsec, preambleTimeMsec);
+    return true;
+} // end of applyModemConfig
+#endif
 
 /** Slottime is the time to detect a transmission has started, consisting of:
   - CAD duration;
@@ -1595,44 +2091,70 @@ void RadioInterface::applyModemConfig()
   - MAC processing time (measured on T-beam) */
 uint8_t RadioInterface::getCadSymbolCount() const
 {
-    return myRegion->wideLora ? getCadSymbolCountWideLora() : getCadSymbolCountSubGhz();
+    return getRegion(resolvedPath.region)->wideLora ? getCadSymbolCountWideLora() : getCadSymbolCountSubGhz();
 }
 
 uint32_t RadioInterface::computeSlotTimeMsec()
 {
-    float sumPropagationTurnaroundMACTime = 0.2 + 0.4 + 7; // in milliseconds
-    float symbolTime = pow_of_2(sf) / bw;                  // in milliseconds
+    return slotTimeForPath(resolvedPath);
+}
 
-    if (myRegion->wideLora) {
+uint32_t RadioInterface::slotTimeForPath(const RadioPath &path) const
+{
+    float sumPropagationTurnaroundMACTime = 0.2 + 0.4 + 7;              // in milliseconds
+    float symbolTime = pow_of_2(path.spreadFactor) / path.bandwidthKHz; // in milliseconds
+    const RegionInfo *region = getRegion(path.region);
+    const bool wide = region && region->wideLora;
+    const uint8_t cad = wide ? getCadSymbolCountWideLora() : getCadSymbolCountSubGhz();
+
+    if (wide) {
         // SX1280 datasheet rev 3.3: CAD duration = (cadSymbolNum + (2*SF + 3) / 32) * Ts, the trailing
         // term being the post-scan processing window. Float division: as ints it truncates to 0 for
         // every legal SF. SX1280, LR1120 and LR2021 all run here, so take the count from the driver.
-        return (getCadSymbolCount() + (2.0f * sf + 3) / 32) * symbolTime + sumPropagationTurnaroundMACTime;
+        return (cad + (2.0f * path.spreadFactor + 3) / 32) * symbolTime + sumPropagationTurnaroundMACTime;
     } else {
         // CAD duration for SX127x is max. 2.25 symbols, for SX126x it is number of symbols + 0.5 symbol.
         // getCadSymbolCount() reports the symbols the scan really runs.
-        return max(2.25, getCadSymbolCount() + 0.5) * symbolTime + sumPropagationTurnaroundMACTime;
+        return max(2.25, cad + 0.5) * symbolTime + sumPropagationTurnaroundMACTime;
     }
 }
 
+uint32_t RadioInterface::slotTimeForPathRef(const PathRef &pathRef) const
+{
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    if (!radioPathService.singlePath()) {
+        RadioPath path;
+        if (pathRef.valid() && radioPathService.resolve(pathRef, path))
+            return slotTimeForPath(path);
+    }
+#else
+    (void)pathRef;
+#endif
+    return slotTimeMsec;
+}
+
+uint32_t RadioInterface::slotTimeForPacket(const meshtastic_MeshPacket *p) const
+{
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    if (p && !radioPathService.singlePath()) {
+        PacketContext ctx;
+        if (packetPool.lookupPacketContext(p, ctx) == PacketContextLookup::Present && ctx.path.valid())
+            return slotTimeForPathRef(ctx.path);
+    }
+#else
+    (void)p;
+#endif
+    return slotTimeMsec;
+}
+
 /**
- * Some regulatory regions limit xmit power.
- * This function should be called by subclasses after setting their desired power.  It might lower it.
- * Re-derives `power` from config each call so a re-init that runs it twice cannot subtract PA gain twice.
+ * Convert the resolved path's regional power to chip output: FEM/PA compensation once, then chip limits.
+ * Starts from the immutable path each call so a re-init cannot subtract compensation twice.
  */
-void RadioInterface::limitPower(int8_t loraMaxPower)
+void RadioInterface::limitPower(int8_t loraMaxPower, int8_t loraMinPower)
 {
     // Work in int: subtracting PA gain from a very negative request would wrap int8_t to a high drive.
-    int txPower = config.lora.tx_power; // applyModemConfig() writes the resolved value back here
-    uint8_t maxPower = 255;             // No limit
-
-    if (myRegion->powerLimit)
-        maxPower = myRegion->powerLimit;
-
-    if ((txPower > maxPower) && !devicestate.owner.is_licensed) {
-        LOG_INFO("Lower Tx power: regulatory limits");
-        txPower = maxPower;
-    }
+    int txPower = resolvedPath.power; // Regional limit already applied to the resolved path
 
 #if HAS_LORA_FEM
     if (!devicestate.owner.is_licensed) {
@@ -1668,17 +2190,28 @@ void RadioInterface::limitPower(int8_t loraMaxPower)
 #endif
     if (txPower > loraMaxPower) // Clamp power to maximum defined level
         txPower = loraMaxPower;
-    if (txPower < INT8_MIN) // The driver raises this to its own floor
-        txPower = INT8_MIN;
+    if (txPower < loraMinPower) // INT8_MIN unless the driver passes its own floor
+        txPower = loraMinPower;
     power = (int8_t)txPower;
 
     LOG_INFO("Final Tx power: %d dBm", power);
 }
 
-void RadioInterface::deliverToReceiver(meshtastic_MeshPacket *p)
+void RadioInterface::deliverToReceiver(meshtastic_MeshPacket *p, const RxContext &rx)
 {
     if (router) {
-        p->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+        p->transport_mechanism = loraTransportFor(radioIndex);
+        if (rxContextIsValid(rx)) {
+            if (!radioPathService.bindRxContext(p, rx)) {
+                LOG_WARN("Drop RX 0x%08x: stale path", p->id);
+                packetPool.release(p);
+                return;
+            }
+        } else if ((rx.flags & RX_CONTEXT_PHYSICAL) && !radioPathService.bindUnknownRxCapture(p, rx)) {
+            LOG_WARN("Drop RX 0x%08x: untaggable capture", p->id);
+            packetPool.release(p);
+            return;
+        }
         router->enqueueReceivedMessage(p);
     }
 }

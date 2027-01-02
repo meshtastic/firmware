@@ -5,9 +5,11 @@
 #include "CryptoEngine.h"
 #include "MeshTypes.h" // Include BEFORE TestUtil.h (provides NodeNum, isBroadcast, etc.)
 #include "NodeDB.h"
+#include "RadioPathService.h"
 #include "Router.h"
 #include "TestUtil.h"
 #include "mesh-pb-constants.h"
+#include "support/PoolPacketTest.h"
 #include <cstdio> // printf() group separators
 #include <cstring>
 #include <unity.h>
@@ -532,7 +534,7 @@ void test_perhapsdecode_collision_selects_matching_psk()
     TEST_ASSERT_TRUE(channels.setActiveByIndex(2) >= 0); // encrypt with slot 2's key
     meshtastic_MeshPacket p = makeEncryptedPacket(h, d);
 
-    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_SUCCESS, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_SUCCESS, testPerhapsDecode(&p));
     // Hash slot 1 was tried first and rejected; the committed channel is the INDEX 2.
     TEST_ASSERT_EQUAL_UINT8(2, p.channel);
     TEST_ASSERT_EQUAL(meshtastic_MeshPacket_decoded_tag, p.which_payload_variant);
@@ -554,7 +556,7 @@ void test_perhapsdecode_wrong_key_is_decode_failure()
     crypto->setKey(stranger);
     meshtastic_MeshPacket p = makeEncryptedPacket(h, makeProbeData());
 
-    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_FAILURE, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_FAILURE, testPerhapsDecode(&p));
     TEST_ASSERT_EQUAL(meshtastic_MeshPacket_encrypted_tag, p.which_payload_variant);
 }
 
@@ -580,9 +582,67 @@ void test_perhapsdecode_unknown_hash_is_opaque()
     meshtastic_MeshPacket p = makeEncryptedPacket((uint8_t)candidate, makeProbeData());
 
     // No channel matched at all: the packet stays opaque (relayable ciphertext).
-    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_OPAQUE, perhapsDecode(&p));
+    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_OPAQUE, testPerhapsDecode(&p));
     TEST_ASSERT_EQUAL(meshtastic_MeshPacket_encrypted_tag, p.which_payload_variant);
 }
+
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+static void configurePathMembershipPaths(PathRef &ref0, PathRef &ref1, PathRef &ref2)
+{
+    RadioPath paths[3];
+    paths[0] = RadioPath{};
+    paths[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    paths[0].usePreset = true;
+    paths[0].region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    paths[0].slot = 1;
+    paths[0].frequencyMHz = 915.0f;
+    paths[1] = paths[0];
+    paths[1].preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    paths[1].slot = 2;
+    paths[2] = paths[0];
+    paths[2].preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+    paths[2].slot = 3;
+    TEST_ASSERT_TRUE(radioPathService.publish(paths, 3));
+    uint8_t masks[MAX_NUM_CHANNELS] = {};
+    masks[0] = 0x03; // channel 0 is a member of paths 0 and 1, not path 2
+    channels.applyPathTable(paths, 3, masks, radioPathService.channelRevision());
+    ref0 = radioPathService.refFor(0);
+    ref1 = radioPathService.refFor(1);
+    ref2 = radioPathService.refFor(2);
+}
+
+void test_perhapsdecode_pathMembershipBlankHash()
+{
+    owner.is_licensed = true;
+    PathRef ref0, ref1, ref2;
+    configurePathMembershipPaths(ref0, ref1, ref2);
+    const uint8_t h0 = (uint8_t)channels.hashForPath(0, ref0);
+    const uint8_t h1 = (uint8_t)channels.hashForPath(0, ref1);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(h0, h1, "blank channel must hash under LongFast on path 0 and MediumFast on path 1");
+
+    TEST_ASSERT_TRUE(channels.setActiveByIndex(0) >= 0);
+    meshtastic_MeshPacket target = makeEncryptedPacket(h1, makeProbeData());
+    RxContext rxTarget;
+    rxTarget.path = ref1;
+    rxTarget.flags = RX_CONTEXT_VALID;
+    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_SUCCESS, testPerhapsDecode(&target, &rxTarget));
+    TEST_ASSERT_EQUAL_UINT8(0, target.channel);
+
+    meshtastic_MeshPacket wrongPath = makeEncryptedPacket(h1, makeProbeData());
+    RxContext rxHome = rxTarget;
+    rxHome.path = ref0;
+    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_OPAQUE, testPerhapsDecode(&wrongPath, &rxHome));
+
+    meshtastic_MeshPacket decoded = target;
+    RxContext rxNonMember = rxTarget;
+    rxNonMember.path = ref2;
+    TEST_ASSERT_EQUAL_INT(DecodeState::DECODE_FAILURE, testPerhapsDecode(&decoded, &rxNonMember));
+
+    TEST_ASSERT_FALSE(channels.decryptForHash(0, h0, ref1));
+    TEST_ASSERT_TRUE(channels.decryptForHash(0, h1, ref1));
+    TEST_ASSERT_FALSE(channels.decryptForHash(0, h1, ref2));
+}
+#endif
 
 #endif // !USERPREFS_BLOCK_POSITION_ON_EVENT_CHANNEL
 
@@ -599,6 +659,7 @@ void setUp(void)
     config.lora.use_preset = true;
     config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
     channels.onConfigChanged(); // computes the hash cache and primaryIndex
+    radioPathService.reset();
     forceCanonicalDefaultSlot0();
     armCryptoSentinel();
 }
@@ -606,6 +667,7 @@ void setUp(void)
 void tearDown(void)
 {
     owner.is_licensed = false;
+    radioPathService.reset();
 }
 
 CK_TEST_ENTRY void setup()
@@ -656,6 +718,9 @@ CK_TEST_ENTRY void setup()
     RUN_TEST(test_perhapsdecode_collision_selects_matching_psk);
     RUN_TEST(test_perhapsdecode_wrong_key_is_decode_failure);
     RUN_TEST(test_perhapsdecode_unknown_hash_is_opaque);
+#if !(MESHTASTIC_EXCLUDE_RADIO_PATHS)
+    RUN_TEST(test_perhapsdecode_pathMembershipBlankHash);
+#endif
 #endif
 
     exit(UNITY_END());

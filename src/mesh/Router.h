@@ -9,6 +9,7 @@
 #include "RadioInterface.h"
 #include "concurrency/LockGuard.h"
 #include "concurrency/OSThread.h"
+#include <atomic>
 #include <memory>
 
 inline bool isCoordinatePortnum(meshtastic_PortNum portnum)
@@ -33,6 +34,9 @@ bool willUsePki(const meshtastic_MeshPacket *p);
 /// pki_encrypted goes out on the channel its destination was last heard on.
 ChannelIndex getEffectiveChannelIndex(const meshtastic_MeshPacket *p);
 
+/// The RF path bound to a packet, or an invalid ref for legacy/unattributed packets.
+PathRef radioPathOfPacket(const meshtastic_MeshPacket *p);
+
 /// rx_time/has_rx_time for "now": a real epoch when the clock is trustworthy, else a
 /// Time::getUptimeSecs() placeholder with valid=false. Uptime seconds are monotonic, so
 /// reconciliation against a later epoch is exact at any age.
@@ -51,7 +55,7 @@ void stampRxTime(meshtastic_MeshPacket *p);
 class Router : protected concurrency::OSThread, protected PacketHistory
 {
   public:
-    // Refusal NAKs we sent for want_ack requests. Small and fixed: refusals are rare and an entry only has to
+    // Refusal NAKs we sent for want_ack requests. Small and fixed; refusals are rare and an entry only has to
     // outlive the sender's few retransmissions. When one is evicted the duplicate gets the plain ACK as before.
     static constexpr uint8_t REFUSAL_CACHE_SIZE = 8; // 8 x 16 B = 128 B, no heap
     static constexpr uint32_t REFUSAL_TTL_MSEC = 5 * 60 * 1000;
@@ -73,6 +77,19 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 
   protected:
     std::unique_ptr<RadioInterface> iface = nullptr;
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    static constexpr bool pathTransactionOpen() { return false; }
+#else
+    /// Set while an owner settings transaction drains radio ingress/TX and publishes paths.
+    std::atomic<bool> pathTransactionActive{false};
+    mutable concurrency::Lock pathWorkLock;
+    void beginPathTransaction()
+    {
+        concurrency::LockGuard guard(&pathWorkLock);
+        pathTransactionActive.store(true, std::memory_order_relaxed);
+    }
+    bool pathTransactionOpen() const { return pathTransactionActive.load(std::memory_order_relaxed); }
+#endif
 
   public:
     using PacketHistory::wasHeardFromSender;
@@ -117,6 +134,11 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     /** Attempt to find a packet in the TxQueue. Returns true if the packet was found. */
     bool findInTxQueue(NodeNum from, PacketId id);
 
+    // Path-scoped internal queue helpers: when path is valid, only a packet bound to it matches.
+    bool findInTxQueueOnPath(NodeNum from, PacketId id, const PathRef &path);
+    bool cancelSendingOnPath(NodeNum from, PacketId id, const PathRef &path);
+    bool cancelSendingToOnPath(NodeNum from, PacketId id, NodeNum to, const PathRef &path);
+
     /** Allocate and return a meshpacket which defaults as send to broadcast from the current node.
      * The returned packet is guaranteed to have a unique packet ID already assigned
      */
@@ -132,6 +154,16 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     /** Return Underlying interface's TX queue status */
     [[nodiscard]] meshtastic_QueueStatus getQueueStatus();
 
+    /** Drop queued/captured path work and pending retries before a settings commit rebuilds paths. */
+#if MESHTASTIC_EXCLUDE_RADIO_PATHS
+    void drainRadioPathWork() {}
+    void resumeRadioPathWork() {}
+#else
+    virtual void drainRadioPathWork();
+    /** End the owner path transaction: allow ingress and TX again and resume the radio. */
+    virtual void resumeRadioPathWork();
+#endif
+
     /**
      * The ack proof verdict sniffReceived() reached for this packet, or ACK_PROOF_ABSENT when it
      * reached none. Only valid until the next packet is sniffed.
@@ -142,10 +174,11 @@ class Router : protected concurrency::OSThread, protected PacketHistory
         return meshtastic_MeshPacket_AckProofStatus_ACK_PROOF_ABSENT;
     }
 
-    /// Router::send()'s hard duty-cycle gate: admits up to the whole duty cycle (exposed for tests).
-    static bool airUtilAllowsTx(float hourlyTxPercent, float effectiveDutyCycle)
+    /// Router::send()'s hard duty-cycle gate: admits up to the whole duty cycle, including prospective airtime.
+    static bool airUtilAllowsTx(float hourlyTxPercent, float effectiveDutyCycle, uint32_t airtimeMsec = 0)
     {
-        return !(hourlyTxPercent > effectiveDutyCycle);
+        const float prospectivePercent = ((float)airtimeMsec * 100.0f) / 3600000.0f;
+        return !(hourlyTxPercent + prospectivePercent > effectiveDutyCycle);
     }
 
     /**
@@ -156,6 +189,13 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      * FIXME, this is kinda a hack because we don't have a nice way yet to say 'wake us because we are 'blocked on this queue'
      */
     void setReceivedMessage();
+
+    /// True while handleReceived() is dispatching a packet on this router.
+    bool isDispatching()
+    {
+        concurrency::LockGuard guard(&deferredLock);
+        return handleDepth > 0;
+    }
 
     /**
      * RadioInterface calls this to queue up packets that have been received from the radio.  The router is now responsible for
@@ -193,18 +233,26 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      * Called immediately on reception, before any further processing.
      * @return true to abandon the packet
      */
-    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p) { return false; }
+    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p, const RxContext *rx = nullptr)
+    {
+        (void)rx;
+        return false;
+    }
 
     /** Relay an opaque packet without admitting it to local routing/history state. */
     virtual bool relayOpaquePacket(const meshtastic_MeshPacket *) { return false; }
 
     /**
-     * Generate the implicit ACK for our own transmission overheard being rebroadcast, using header
-     * fields only (from/id). Split out of shouldFilterReceived() so it can also run when the auth
-     * gate short-circuits a packet we cannot decrypt (a PKI DM we originated is opaque to us, so
-     * without this the client never sees "Delivered to mesh" for DMs).
+     * ACK our own pending packet when we overhear it being relayed: (from/id), then our recorded frame
+     * or, for re-encoded channel traffic, the same decoded message. Split out so it also runs when the
+     * auth gate short-circuits a packet we cannot decrypt (a PKI DM we originated).
      */
-    virtual void perhapsGenerateImplicitAckForOwnOverheard(const meshtastic_MeshPacket *) {}
+    virtual void perhapsAckOurRelayedPacket(const meshtastic_MeshPacket *) {}
+
+#if !MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
+    /** Called by send() with each encrypted frame we transmit, so a retransmitting router can record its wire form. */
+    virtual void noteWireForm(const meshtastic_MeshPacket *) {}
+#endif
 
     /**
      * Determine if hop_limit should be decremented for a relay operation.
@@ -243,6 +291,10 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      */
     void useReceivedPayload(meshtastic_MeshPacket *relay) const;
 
+    /// Swap p's decoded payload for an already encoded frame, so send() transmits those bytes instead of re-encoding.
+    static void useEncodedPayload(meshtastic_MeshPacket *p, const pb_byte_t *bytes, pb_size_t size, uint8_t channel,
+                                  bool pkiEncrypted);
+
     /// The received frame set by ReceivedFrameScope, or nullptr outside one.
     const meshtastic_MeshPacket *receivedFrame = nullptr;
 
@@ -256,7 +308,8 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      * Send an ack or a nak packet back towards whoever sent idFrom
      */
     void sendAckNak(meshtastic_Routing_Error err, NodeNum to, PacketId idFrom, ChannelIndex chIndex, uint8_t hopLimit = 0,
-                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr);
+                    bool ackWantsAck = false, const meshtastic_MeshPacket *relaySource = nullptr,
+                    const RxContext *arrival = nullptr);
 
     /** Answer an undecodable want_ack packet addressed to us with err, once per (from, id). */
     void nakUndecodable(const meshtastic_MeshPacket *p, meshtastic_Routing_Error err);
@@ -276,14 +329,14 @@ class Router : protected concurrency::OSThread, protected PacketHistory
      * Called from perhapsHandleReceived() for radio ingress and from deliverLocal() for our own
      * loopback, so p may be locally generated. Does NOT free p; the caller still owns it.
      */
-    void handleReceived(meshtastic_MeshPacket *p, RxSource src = RX_SRC_RADIO);
+    void handleReceived(meshtastic_MeshPacket *p, RxSource src = RX_SRC_RADIO, const RxContext *rx = nullptr);
 
     /**
      * The body of handleReceived(): decode, run modules, publish to MQTT. Split out so the
      * depth-guarded drain in handleReceived() can process a deferred packet without re-entering
      * the drain (and without touching handleDepth) - keeping the stack flat.
      */
-    void dispatchReceived(meshtastic_MeshPacket *p, RxSource src);
+    void dispatchReceived(meshtastic_MeshPacket *p, RxSource src, const RxContext *rx = nullptr);
 
     /**
      * Publish a PKI DM between two other nodes to MQTT. Opaque to us, it never reaches the publish in
@@ -356,6 +409,9 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     /** Frees the provided packet, and generates a NAK indicating the specifed error while sending */
     void abortSendAndNak(meshtastic_Routing_Error err, meshtastic_MeshPacket *p);
 
+    /** Drop p, with a NAK if it is ours, and return the duty cycle error */
+    ErrorCode dropForDutyCycle(meshtastic_MeshPacket *p);
+
 #ifdef PIO_UNIT_TESTING
   public:
     /// High-water mark of handleDepth across this Router's life. The deferral must keep it at 1:
@@ -382,13 +438,15 @@ enum class RoutingAuthVerdict {
 
 /** FIXME - move this into a mesh packet class
  * Remove any encryption and decode the protobufs inside this packet (if necessary).
+ * authenticate=false skips receive signature policy and NodeDB signer updates for our own recorded frame.
  *
  * @return true for success, false for corrupt packet.
  */
-DecodeState perhapsDecode(meshtastic_MeshPacket *p);
+DecodeState perhapsDecode(meshtastic_MeshPacket *p, const RxContext *rx = nullptr, bool authenticate = true,
+                          const PacketContext *originalContext = nullptr);
 
 /** Apply receive authentication before routing state mutation; unknown-channel packets may remain opaque relay-only. */
-RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p);
+RoutingAuthVerdict passesRoutingAuthGate(meshtastic_MeshPacket *p, const RxContext *rx = nullptr, RxContext *authOut = nullptr);
 #ifdef PIO_UNIT_TESTING
 uint32_t routingAuthEvaluationCount();
 void resetRoutingAuthEvaluationCount();
@@ -414,8 +472,10 @@ bool checkXeddsaReceivePolicy(meshtastic_MeshPacket *p, bool *keyMismatch = null
  *
  * @param chIndex the channel index p carries before encoding rewrites it to a hash.
  * @param haveDestKey whether a public key for p->to was resolvable.
+ * @param knownContext explicit sidecar scope when p is a non-pool stack scratch packet.
  */
-bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey);
+bool wouldEncryptWithPKC(const meshtastic_MeshPacket *p, ChannelIndex chIndex, bool haveDestKey,
+                         const PacketContext *knownContext = nullptr);
 #endif
 
 /** An encrypted unicast to us on channel 0 whose sender's key we hold in no tier the decryptor reads. */

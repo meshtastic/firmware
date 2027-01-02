@@ -685,6 +685,22 @@ static void test_directSendWhileSharing_reArmsNotice()
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, logLinesContaining(kPolicySkipLine), "notice must return after on -> off");
 }
 
+// Sharing only on a private secondary must still send: the primary being off is not a reason to skip.
+static void test_directSend_sharingOnlyOnSecondary_isSent()
+{
+    installGateFixture();
+    channelFile.channels[1] = channelFile.channels[0];
+    channelFile.channels[1].index = 1;
+    channelFile.channels[1].role = meshtastic_Channel_Role_SECONDARY;
+    channelFile.channels[1].settings.has_module_settings = true;
+    channelFile.channels[1].settings.module_settings.position_precision = 32;
+    if (channelFile.channels_count < 2)
+        channelFile.channels_count = 2;
+
+    TEST_ASSERT_TRUE(gateModule->sendOurPosition());
+    TEST_ASSERT_EQUAL_UINT32(1, positionSends());
+}
+
 // A router refusal is a real failure, not a policy skip: lastGpsSend stays unstamped, so every tick retries, and the
 // first accepted send stamps the cadence so the ticks after it are quiet.
 static void test_runOnce_routerRefusal_retriesEveryTick()
@@ -961,6 +977,7 @@ void setup()
     RUN_TEST(test_allocReply_client_answersPositionRequest);
     RUN_TEST(test_runOnce_sharingOnOnlyWhileChannelBusy_noticeStillReturns);
     RUN_TEST(test_directSendWhileSharing_reArmsNotice);
+    RUN_TEST(test_directSend_sharingOnlyOnSecondary_isSent);
     RUN_TEST(test_runOnce_routerRefusal_retriesEveryTick);
     RUN_TEST(test_trySmartBroadcast_sharingOff_isQuiet);
     RUN_TEST(test_takTrackerPli_fullPrecisionPrivateChannel_sendsExactFix);

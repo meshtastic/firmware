@@ -2,6 +2,7 @@
 
 #include "FloodingRouter.h"
 #include <map>
+#include <memory>
 #include <optional>
 
 /**
@@ -42,6 +43,16 @@ struct PendingPacket {
 
     /** Initial remaining retry count, used to detect whether a retry has fired. */
     uint8_t initialNumRetransmissions = 0;
+
+#if !MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
+    /** Wire form of our first frame for this packet, resent unchanged by every retry; empty when none was recorded. */
+    std::unique_ptr<uint8_t[]> wire;
+    pb_size_t wireSize = 0;
+    /** The channel byte that frame carried on the air. */
+    uint8_t wireChannel = 0;
+    /** Whether that recorded frame was PKI-encrypted. */
+    bool wirePki = false;
+#endif
 
     PendingPacket() {}
     explicit PendingPacket(meshtastic_MeshPacket *p, uint8_t numRetransmissions);
@@ -93,6 +104,9 @@ class NextHopRouter : public FloodingRouter
      * @return an error code
      */
     virtual ErrorCode send(meshtastic_MeshPacket *p) override;
+#if !MESHTASTIC_EXCLUDE_RADIO_PATHS
+    void drainRadioPathWork() override;
+#endif
 
     /** Do our retransmission handling */
     virtual int32_t runOnce() override
@@ -153,7 +167,7 @@ class NextHopRouter : public FloodingRouter
      * Called immediately on reception, before any further processing.
      * @return true to abandon the packet
      */
-    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p) override;
+    virtual bool shouldFilterReceived(const meshtastic_MeshPacket *p, const RxContext *rx = nullptr) override;
     bool relayOpaquePacket(const meshtastic_MeshPacket *p) override;
     // Dedup helper for relayOpaquePacket: true if (from,id) is already recorded; otherwise records it
     // (round-robin eviction) and returns false. Pure function of the table - no clock.
@@ -169,6 +183,14 @@ class NextHopRouter : public FloodingRouter
      */
     PendingPacket *findPendingPacket(NodeNum from, PacketId id) { return findPendingPacket(GlobalPacketId(from, id)); }
     PendingPacket *findPendingPacket(GlobalPacketId p);
+
+#if !MESHTASTIC_EXCLUDE_IMPLICIT_ACK_CHECK
+    /** Router::send() hands us each frame we transmit: record the first one for a pending packet we originated. */
+    void noteWireForm(const meshtastic_MeshPacket *p) override;
+#endif
+
+    /** A copy of p's packet to send as the next attempt, carrying the frame noteWireForm() recorded when present. */
+    meshtastic_MeshPacket *allocRetryCopy(const PendingPacket &p);
 
     /**
      * Add p to the list of packets to retransmit occasionally.  We will free it once we stop retransmitting.

@@ -161,11 +161,13 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
     }
 #endif
     meshtastic_Channel *ch = &channels.getByIndex(mp.channel);
+    const RxContext *arrival = arrivalOf(mp);
+    const char *channelName = arrival ? channels.getNameForPath(mp.channel, arrival->path) : ch->settings.name;
     const bool isResponse = messageIsResponse(r);
     // RoutingModule leaves remote admin for us to pass to the client: a request now, a response once accepted below
     const bool toClient = mp.from != 0 && !RoutingModule::isUnlicensedTraffic(mp);
     if (toClient && !isResponse)
-        service->handleFromRadio(&mp);
+        service->handleFromRadio(&mp, arrival);
     if (isResponse) {
         // Only accept a response from a remote we sent the matching request to. from == 0 is a
         // local client, which PhoneAPI has already gated.
@@ -180,7 +182,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         }
         LOG_TRACE("Allow admin response message");
         if (toClient)
-            service->handleFromRadio(&mp);
+            service->handleFromRadio(&mp, arrival);
     } else if (mp.from == 0) {
         // Local admin from a BLE/USB/TCP client. from == 0 cannot arrive from the
         // mesh: RF, MQTT and UDP ingress drop it, and the source gate above rejects
@@ -203,7 +205,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
             return handled;
         }
 #endif
-    } else if (!mp.pki_encrypted && strcasecmp(ch->settings.name, Channels::adminChannel) == 0) {
+    } else if (!mp.pki_encrypted && strcasecmp(channelName, Channels::adminChannel) == 0) {
         // Channel-encrypted only: a PKI DM decodes as channel 0, so a primary named "admin" would let any keyed node in.
         if (!config.security.admin_channel_enabled) {
             LOG_INFO("Ignore admin channel, legacy admin disabled");
@@ -863,6 +865,13 @@ void AdminModule::handleSetOwner(const meshtastic_User &o)
             warnLicensedMode();
             channelsSanitized = true;
         }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+        if (radioType == LR2021_RADIO && owner.is_licensed && channels.syncDefaultSidebandChannels(nullptr, 0)) {
+            channels.onConfigChanged();
+            nodeDB->forgetChannelProofs();
+            channelsSanitized = true;
+        }
+#endif
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
         if (owner.is_licensed && config.lora.region != meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
             identityUpdated = nodeDB->generateCryptoKeyPair();
@@ -1102,7 +1111,7 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
                 if (!isRegionUnset && validatedLora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
                     validatedLora.tx_enabled = false;
                 }
-                // Ensure initRegion() uses the newly validated region
+                // Stage the candidate region for keygen; the commit publishes it.
                 config.lora.region = validatedLora.region;
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
                 if (owner.is_licensed && isRegionUnset && validatedLora.region > meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
@@ -1116,12 +1125,12 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
                         nodeDB->licensedIdentityMigrationPending = false;
                 }
 #endif
-                initRegion();
-                if (getEffectiveDutyCycle() < 100) {
+                const RegionInfo *validatedRegion = getRegion(validatedLora.region);
+                if (getEffectiveDutyCycle(validatedRegion) < 100) {
                     validatedLora.ignore_mqtt = true; // Ignore MQTT by default if region has a duty cycle limit
                 }
 #if !MESHTASTIC_EXCLUDE_MQTT
-                if (MQTT::applyRegionRootTopic(myRegion->name))
+                if (MQTT::applyRegionRootTopic(validatedRegion->name))
                     changes |= SEGMENT_MODULECONFIG;
 #endif
                 changes |= SEGMENT_CONFIG;
@@ -1156,12 +1165,12 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
             // apply the same housekeeping as an explicit region change.
             if (validatedLora.region != oldLoraConfig.region) {
                 config.lora.region = validatedLora.region;
-                initRegion();
-                if (getEffectiveDutyCycle() < 100) {
+                const RegionInfo *validatedRegion = getRegion(validatedLora.region);
+                if (getEffectiveDutyCycle(validatedRegion) < 100) {
                     validatedLora.ignore_mqtt = true; // Ignore MQTT by default if region has a duty cycle limit
                 }
 #if !MESHTASTIC_EXCLUDE_MQTT
-                if (MQTT::applyRegionRootTopic(myRegion->name))
+                if (MQTT::applyRegionRootTopic(validatedRegion->name))
                     changes |= SEGMENT_MODULECONFIG;
 #endif
                 changes |= SEGMENT_CONFIG;
@@ -1457,7 +1466,11 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
 
 void AdminModule::handleSetChannel(const meshtastic_Channel &cc)
 {
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    channels.setChannel(channels.claimedByUser(cc));
+#else
     channels.setChannel(cc);
+#endif
     if (channels.ensureLicensedOperation()) {
         warnLicensedMode();
     }
@@ -2001,6 +2014,11 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
     if (channels.ensureLicensedOperation()) {
         warnLicensedMode();
     }
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    if (radioType == LR2021_RADIO && channels.syncDefaultSidebandChannels(nullptr, 0)) {
+        nodeDB->forgetChannelProofs();
+    }
+#endif
     channels.onConfigChanged();
 
     if (strcmp(p.call_sign, "N0CALL") == 0) {
@@ -2129,7 +2147,9 @@ void AdminModule::noteOutgoingAdminRequest(const meshtastic_MeshPacket &p)
     const ChannelIndex channel = getEffectiveChannelIndex(&p);
 #if !(MESHTASTIC_EXCLUDE_PKI)
     const bool haveDestKey = nodeDB->copyPublicKey(p.to, destKey);
-    keyValid = haveDestKey && wouldEncryptWithPKC(&p, channel, haveDestKey);
+    // This arrives as the phone's stack scratch packet: explicitly unbound, not a pool lookup.
+    PacketContext unboundCtx;
+    keyValid = haveDestKey && wouldEncryptWithPKC(&p, channel, haveDestKey, &unboundCtx);
 #endif
 
     // One entry per request (a client sends N indexed get_channel requests, each answered once, so
@@ -2423,6 +2443,23 @@ void AdminModule::warnOnChannelSet(const meshtastic_Channel &cc)
         return;
 
     bool blankPsk = (cc.settings.psk.size == 0 && !owner.is_licensed);
+#if RADIO_PATHS_AUTO_SIDEBANDS && !(MESHTASTIC_EXCLUDE_RADIO_PATHS) && !(MESHTASTIC_EXCLUDE_RADIO_PATHS_LISTEN_SETS)
+    bool matchesOwnSidebandPath = false;
+    RadioPath sidePath;
+    if (channels.sidebandPathForChannel(cc.index, sidePath)) {
+        const char *sidePresetName = radioPathSidebandChannelName(sidePath);
+        matchesOwnSidebandPath = sidePresetName && strcmp(cc.settings.name, sidePresetName) == 0;
+        if (cc.settings.psk.size == 0 && channels.getKey(cc.index).length > 0)
+            blankPsk = false;
+    }
+    if (matchesOwnSidebandPath) {
+        if (blankPsk)
+            queueChannelWarning(cc.index, false, true, meshtastic_ClientNotification_NotificationType_CHANNEL_BLANK_PSK,
+                                "Channel %d '%s' has a blank PSK (no encryption) instead of default key", // max 100 bytes
+                                cc.index, cc.settings.name);
+        return;
+    }
+#endif
 
     if (!config.lora.use_preset) { // custom or unset preset can mistype things too
         const char *mistypePreset = nullptr;
