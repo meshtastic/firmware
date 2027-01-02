@@ -28,8 +28,8 @@ static void test_lr11x0_setFrequency_sends_hertz()
 static void test_lr11x0_lora_modulation_setters_send_modulation_params()
 {
     LR11X0_RADIO(hal);
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(RADIOLIB_UNIT_KILO(250))); // first: the SF divides by it
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setSpreadingFactor(9));
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(RADIOLIB_UNIT_KILO(250)));
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setCodingRate(5, true));
     TEST_ASSERT_EQUAL_UINT32(3, hal.count(op16(RADIOLIB_LR11X0_CMD_SET_MODULATION_PARAMS)));
 }
@@ -38,6 +38,7 @@ static void test_lr11x0_lora_modulation_setters_send_modulation_params()
 static void test_lr11x0_coding_rate_long_interleaves_except_4_7()
 {
     LR11X0_RADIO(hal);
+    (void)radio.setBandwidth(RADIOLIB_UNIT_KILO(250)); // setCodingRate() divides by it
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setCodingRate(5, true));
     const auto *t = hal.last(op16(RADIOLIB_LR11X0_CMD_SET_MODULATION_PARAMS));
     TEST_ASSERT_NOT_NULL(t);
@@ -91,6 +92,7 @@ static ChannelScanConfig_t lr11x0CadConfig(uint8_t exitMode = RADIOLIB_LR11X0_CA
 // As on the LR2021, startCad() indexes det_peak by SF - 5 and the SF starts at 0 without begin().
 static void lr11x0SetSf(RecordingHal &hal, LR1121 &radio, uint8_t sf)
 {
+    (void)radio.setBandwidth(RADIOLIB_UNIT_KILO(250)); // setSpreadingFactor() divides by it
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setSpreadingFactor(sf));
     hal.transactions.clear();
 }

@@ -56,8 +56,8 @@ static void test_sx126x_setFrequency_sends_the_frf_word()
 static void test_sx126x_lora_modulation_setters_send_modulation_params()
 {
     SX126X_RADIO(hal);
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(RADIOLIB_UNIT_KILO(250))); // first: the SF divides by it
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setSpreadingFactor(9));
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(RADIOLIB_UNIT_KILO(250)));
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setCodingRate(5));
     TEST_ASSERT_EQUAL_UINT32(3, hal.count({RADIOLIB_SX126X_CMD_SET_MODULATION_PARAMS}));
 }

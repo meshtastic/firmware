@@ -165,6 +165,24 @@ template <typename T> bool LR20x0Interface<T>::init()
     LOG_DEBUG_RADIO("Set RF1 switch to %s", isLr20x0HighBand(getFreq()) ? "2.4GHz" : "SubGHz");
 #endif
 
+    // Before begin(): from RadioLib 8.0 setRfSwitchTable() only stores the table, and every begin() programs the DIOs from it
+#ifdef LR2021_DIO_AS_RF_SWITCH
+    bool dioAsRfSwitch = true;
+#elif defined(ARCH_PORTDUINO)
+    bool dioAsRfSwitch = portduino_config.has_rfswitch_table;
+    if (dioAsRfSwitch)
+        buildRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table, RFSW_MODE_COUNT + 1, lr20x0_switch_dio_nums,
+                           lr20x0_switch_dio_consts, sizeof(lr20x0_switch_dio_nums) / sizeof(lr20x0_switch_dio_nums[0]),
+                           lr20x0_rfswitch_mode_map);
+#else
+    bool dioAsRfSwitch = false;
+#endif
+
+    if (dioAsRfSwitch) {
+        lora.setRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table);
+        LOG_DEBUG_RADIO("Set DIO RF switch");
+    }
+
     // Allow extra time for TCXO to stabilize after power-on
     delay(10);
 
@@ -179,8 +197,9 @@ template <typename T> bool LR20x0Interface<T>::init()
         res = lora.begin(loraBeginConfig());
     }
 
-    // If init failed for any reason other than chip not found, retry without TCXO (XTAL mode)
-    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
+    // If init failed, retry without TCXO (XTAL mode). CHIP_NOT_FOUND counts: from RadioLib 8.0 it is also what a chip that
+    // is there but failed its version reads comes back as (#12655)
+    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && tcxoVoltage > 0) {
         LOG_WARN("LR20x0 init failed with TCXO Vref %f V (err %d), retry without TCXO", tcxoVoltage, res);
         tcxoVoltage = 0;
         lora.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
@@ -225,23 +244,6 @@ template <typename T> bool LR20x0Interface<T>::init()
 
     if (res == RADIOLIB_ERR_NONE)
         res = lora.setCRC(2);
-
-#ifdef LR2021_DIO_AS_RF_SWITCH
-    bool dioAsRfSwitch = true;
-#elif defined(ARCH_PORTDUINO)
-    bool dioAsRfSwitch = portduino_config.has_rfswitch_table;
-    if (dioAsRfSwitch)
-        buildRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table, RFSW_MODE_COUNT + 1, lr20x0_switch_dio_nums,
-                           lr20x0_switch_dio_consts, sizeof(lr20x0_switch_dio_nums) / sizeof(lr20x0_switch_dio_nums[0]),
-                           lr20x0_rfswitch_mode_map);
-#else
-    bool dioAsRfSwitch = false;
-#endif
-
-    if (dioAsRfSwitch) {
-        lora.setRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table);
-        LOG_DEBUG_RADIO("Set DIO RF switch");
-    }
 
     if (res == RADIOLIB_ERR_NONE) {
         if (config.lora.sx126x_rx_boosted_gain) { // the name is unfortunate but historically accurate
@@ -429,7 +431,7 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             delay(100);
             res = lora.begin(loraBeginConfig(freq));
         }
-        if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
+        if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && tcxoVoltage > 0) {
             LOG_WARN("LR20x0 band-hop begin TCXO failed (%s%d), retry without TCXO", radioLibErr, res);
             tcxoVoltage = 0;
             lora.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
@@ -452,13 +454,6 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             return false;
         }
-
-#ifdef LR2021_DIO_AS_RF_SWITCH
-        lora.setRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table);
-#elif ARCH_PORTDUINO
-        if (portduino_config.has_rfswitch_table)
-            lora.setRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table);
-#endif
 
         res = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
         if (res != RADIOLIB_ERR_NONE) {
@@ -809,7 +804,7 @@ template <typename T> bool LR20x0Interface<T>::isChannelActive()
                                        .detMin = RADIOLIB_LR2021_CAD_PARAM_DEFAULT,
                                        .exitMode = CAD_EXIT_MODE_RX,
                                        .rxTimeout = cadRxTimeoutUsec,
-                                       .rxSymbols = 0, // 0 leaves the sync timeout that begin() set
+                                       .rxSymbols = 0, // 0 is no sync timeout; RadioLib sends it with every scan
                                        // DS rev 2.2 6.8.3: only routes IRQs to a pin, so keep
                                        // preamble/header off it - they would fire the ISR mid-frame
                                        .irqFlags = RADIOLIB_IRQ_CAD_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_RX_DONE) |

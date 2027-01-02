@@ -27,6 +27,7 @@ static void test_sx127x_setFrequency_writes_the_frf_registers()
 static void test_sx127x_setSpreadingFactor_writes_modem_config_2()
 {
     SX127X_RADIO(hal);
+    (void)radio.setBandwidth(RADIOLIB_UNIT_KILO(250)); // setSpreadingFactor() divides by it
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setSpreadingFactor(9));
     TEST_ASSERT_EQUAL_HEX8(9, hal.registers[RADIOLIB_SX127X_REG_MODEM_CONFIG_2] >> 4);
 }

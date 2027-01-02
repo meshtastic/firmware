@@ -151,6 +151,24 @@ template <typename T> bool LR11x0Interface<T>::init()
     LOG_DEBUG_RADIO("Set RF1 switch to %s", getFreq() < 1e9 ? "SubGHz" : "2.4GHz");
 #endif
 
+    // Before begin(): from RadioLib 8.0 setRfSwitchTable() only stores the table, and every begin() programs the DIOs from it
+#ifdef LR11X0_DIO_AS_RF_SWITCH
+    bool dioAsRfSwitch = true;
+#elif defined(ARCH_PORTDUINO)
+    bool dioAsRfSwitch = portduino_config.has_rfswitch_table;
+    if (dioAsRfSwitch)
+        buildRfSwitchTable(rfswitch_dio_pins, rfswitch_table, RFSW_MODE_COUNT + 1, lr11x0_switch_dio_nums,
+                           lr11x0_switch_dio_consts, sizeof(lr11x0_switch_dio_nums) / sizeof(lr11x0_switch_dio_nums[0]),
+                           lr11x0_rfswitch_mode_map);
+#else
+    bool dioAsRfSwitch = false;
+#endif
+
+    if (dioAsRfSwitch) {
+        lora.setRfSwitchTable(rfswitch_dio_pins, rfswitch_table);
+        LOG_DEBUG_RADIO("Set DIO RF switch");
+    }
+
     // Allow extra time for TCXO to stabilize after power-on
     delay(10);
 
@@ -172,13 +190,13 @@ template <typename T> bool LR11x0Interface<T>::init()
         attemptVoltage = RadioLibTCXOVoltage_t::VoltageNone;
     int res = tryBegin(1, attemptVoltage);
 
-    // 2. XTAL failed with the chip present, so fall back to the TCXO if one was configured
-    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND &&
-        tcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone) {
+    // 2. XTAL failed, so fall back to the TCXO if one was configured. CHIP_NOT_FOUND counts: from RadioLib 8.0 it is also
+    // what a chip that is there but failed its version reads comes back as (#12655)
+    if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && tcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone) {
         LOG_WARN("LR11x0 XTAL init failed (err %d), retry with TCXO Vref %f V", res, tcxoVolts);
         attemptVoltage = tcxoVoltage;
         res = tryBegin(2, attemptVoltage);
-        if (res == RADIOLIB_ERR_NONE)
+        if (res == RADIOLIB_ERR_NONE && lora.tcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone)
             LOG_INFO("LR11x0 init success with TCXO Vref %f V", tcxoVolts);
     }
 
@@ -190,7 +208,8 @@ template <typename T> bool LR11x0Interface<T>::init()
         res = tryBegin(3, attemptVoltage);
     }
 
-    resolvedTcxoVoltage = attemptVoltage;
+    // RadioLib 8.0 falls back to the XTAL inside begin() when the TCXO does not start, and clears its Vref to say so
+    resolvedTcxoVoltage = res == RADIOLIB_ERR_NONE ? lora.tcxoVoltage : attemptVoltage;
 
     if (res == RADIOLIB_ERR_NONE && resolvedTcxoVoltage != RadioLibTCXOVoltage_t::VoltageNone) {
         // Standby and TX/RX fallback on STDBY_XOSC keep the TCXO powered
@@ -219,7 +238,7 @@ template <typename T> bool LR11x0Interface<T>::init()
                 lora.tcxoVoltage = tcxoVoltage;
                 res = lora.begin(loraBeginConfig());
                 if (res == RADIOLIB_ERR_NONE)
-                    resolvedTcxoVoltage = tcxoVoltage;
+                    resolvedTcxoVoltage = lora.tcxoVoltage;
             } else {
                 LOG_ERROR("LR1110 firmware recovery FAILED %s%d - reboot to retry", radioLibErr, upd);
             }
@@ -229,7 +248,9 @@ template <typename T> bool LR11x0Interface<T>::init()
     }
 #endif
 
-    if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || lr11x0SpiFailed(res))
+    // UNSUPPORTED_FIRMWARE is RadioLib 8.0's answer to another LR11x0 part than T, which was CHIP_NOT_FOUND before: begin()
+    // stopped there, and the version read below would hide it
+    if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_UNSUPPORTED_FIRMWARE || lr11x0SpiFailed(res))
         return false;
 
     LR11x0VersionInfo_t version;
@@ -265,7 +286,7 @@ template <typename T> bool LR11x0Interface<T>::init()
             LOG_ERROR("LR11x0 re-init after firmware update failed %s%d", radioLibErr, res);
             return false;
         }
-        resolvedTcxoVoltage = tcxoVoltage;
+        resolvedTcxoVoltage = lora.tcxoVoltage;
 
         if (lora.getVersionInfo(&version) == RADIOLIB_ERR_NONE) {
             transceiverFw = ((uint16_t)version.fwMajor << 8) | version.fwMinor;
@@ -288,23 +309,6 @@ template <typename T> bool LR11x0Interface<T>::init()
     // FIXME: May want to set depending on a definition, currently all LR1110 variant files use the DC-DC regulator option
     if (res == RADIOLIB_ERR_NONE)
         res = lora.setRegulatorDCDC();
-
-#ifdef LR11X0_DIO_AS_RF_SWITCH
-    bool dioAsRfSwitch = true;
-#elif defined(ARCH_PORTDUINO)
-    bool dioAsRfSwitch = portduino_config.has_rfswitch_table;
-    if (dioAsRfSwitch)
-        buildRfSwitchTable(rfswitch_dio_pins, rfswitch_table, RFSW_MODE_COUNT + 1, lr11x0_switch_dio_nums,
-                           lr11x0_switch_dio_consts, sizeof(lr11x0_switch_dio_nums) / sizeof(lr11x0_switch_dio_nums[0]),
-                           lr11x0_rfswitch_mode_map);
-#else
-    bool dioAsRfSwitch = false;
-#endif
-
-    if (dioAsRfSwitch) {
-        lora.setRfSwitchTable(rfswitch_dio_pins, rfswitch_table);
-        LOG_DEBUG_RADIO("Set DIO RF switch");
-    }
 
 #ifdef LR11X0_FORCE_HP_PA
     // begin() picked the PA from the power level; re-apply it on the high-power PA (see applyOutputPower())
@@ -416,25 +420,12 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
     lora.tcxoVoltage = resolvedTcxoVoltage;
     int res = lora.begin(loraBeginConfig());
     if (res == RADIOLIB_ERR_NONE) {
-        // begin() reset the delay to RadioLib's default
-        applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
+        // begin() reset the delay to RadioLib's default. Its own Vref, not ours: it may have fallen back to the XTAL
+        applyTcxoStartupDelay(lora, lora.tcxoVoltage);
         res = lora.setCRC(2);
     }
     if (res == RADIOLIB_ERR_NONE)
         res = lora.setRegulatorDCDC();
-
-#ifdef LR11X0_DIO_AS_RF_SWITCH
-    bool dioAsRfSwitch = true;
-#elif defined(ARCH_PORTDUINO)
-    bool dioAsRfSwitch = portduino_config.has_rfswitch_table;
-#else
-    bool dioAsRfSwitch = false;
-#endif
-
-    // setRfSwitchTable() pushed the DIO switch config to the chip when init() called it; a reset chip has
-    // lost it and begin() does not restore it
-    if (res == RADIOLIB_ERR_NONE && dioAsRfSwitch)
-        lora.setRfSwitchTable(rfswitch_dio_pins, rfswitch_table);
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("LR11x0 re-init failed %s%d", radioLibErr, res);
@@ -789,7 +780,7 @@ template <typename T> bool LR11x0Interface<T>::isChannelActive()
                                        .detMin = RADIOLIB_LR11X0_CAD_PARAM_DEFAULT,
                                        .exitMode = RADIOLIB_LR11X0_CAD_EXIT_MODE_RX,
                                        .rxTimeout = cadRxTimeoutUsec,
-                                       .rxSymbols = 0, // 0 leaves the sync timeout that begin() set
+                                       .rxSymbols = 0, // 0 is no sync timeout; RadioLib sends it with every scan
                                        .irqFlags = cadIrqFlags,
                                        .irqMask = cadIrqFlags}}; // ignored: startChannelScan() sends irqFlags twice
     int16_t result = trySetStandby();

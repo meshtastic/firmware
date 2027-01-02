@@ -12,6 +12,7 @@
 static void lr2021Tune(RecordingHal &hal, LR2021 &radio)
 {
     (void)radio.setFrequency(RADIOLIB_UNIT_MEGA(915));
+    (void)radio.setBandwidth(RADIOLIB_UNIT_KILO(250)); // setSpreadingFactor() divides by it
     hal.transactions.clear();
 }
 

@@ -8,38 +8,6 @@
 // Restarting RX after a frame is a standby and the whole RX setup again, deaf throughout, where a continuous RX is still
 // listening. We pick that RX back up instead, once the chip reports it is still in RX.
 
-/// RadioLib's LR11x0::readData() without its ClearRxBuffer, which zeroes the next frame as continuous RX writes it (#12228).
-/// RadioLib moved that clear to finishReceive() in its PR #1958: delete this once the pin includes it.
-template <class T> class LR11x0NoRxClear : public T
-{
-  public:
-    using T::T;
-
-    int16_t readData(uint8_t *data, size_t len) override
-    {
-        uint8_t modem = RADIOLIB_LR11X0_PACKET_TYPE_NONE;
-        int16_t state = this->getPacketType(&modem);
-        RADIOLIB_ASSERT(state);
-        if (modem != RADIOLIB_LR11X0_PACKET_TYPE_LORA && modem != RADIOLIB_LR11X0_PACKET_TYPE_GFSK)
-            return RADIOLIB_ERR_WRONG_MODEM;
-
-        // As RadioLib: a header error counts only without a valid header, which may be left over from the previous frame
-        const uint32_t flags = this->getIrqStatus();
-        const bool crcBad = (flags & RADIOLIB_LR11X0_IRQ_CRC_ERR) ||
-                            ((flags & RADIOLIB_LR11X0_IRQ_HEADER_ERR) && !(flags & RADIOLIB_LR11X0_IRQ_SYNC_WORD_HEADER_VALID));
-
-        uint8_t offset = 0; // the chip moves the buffer base on every frame
-        size_t length = this->getPacketLength(true, &offset);
-        if (len != 0 && len < length)
-            length = len;
-        state = this->readBuffer8(data, length, offset);
-        RADIOLIB_ASSERT(state);
-
-        state = this->clearIrqState(RADIOLIB_LR11X0_IRQ_ALL);
-        return crcBad ? RADIOLIB_ERR_CRC_MISMATCH : state;
-    }
-};
-
 /**
  * \brief Adapter for LR11x0 radio family. Implements common logic for child classes.
  * \tparam T RadioLib module type for LR11x0: SX1262, SX1268.
@@ -73,7 +41,7 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     /**
      * Specific module instance
      */
-    LR11x0NoRxClear<T> lora;
+    T lora;
 
     int16_t getCurrentRSSI() override;
 
