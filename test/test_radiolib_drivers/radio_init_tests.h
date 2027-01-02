@@ -1,18 +1,18 @@
 #pragma once
 
 // LR11x0Interface::init() and LR20x0Interface::init(), run whole against a modelled chip, for #12655: what a RadioLib bump
-// breaks without a compile error to show for it. All pass on the pinned RadioLib; on a newer one they fail until the
+// breaks without a compile error to show for it. All pass on RadioLib before 8.0; on 8.0 and later they fail until the
 // interfaces handle the change.
 //
 // RF switch: from jgromes/RadioLib@c5f30a1c5 setRfSwitchTable() only stores the table and begin() programs the DIOs. An
 // interface that hands the table over after its last begin() comes up with the front-end switch unconfigured, and is deaf
 // and mute. The tests look only at what the chip was sent since its last hardware reset, so they hold for either order.
 //
-// TCXO_OPTIONAL: the pinned findChip() takes a failed version read for a found chip, so begin() goes on to fail on the
-// oscillator and the interface tries the other one. Newer RadioLib retries the read and then returns
+// TCXO_OPTIONAL: before 8.0 findChip() takes a failed version read for a found chip, so begin() goes on to fail on the
+// oscillator and the interface tries the other one. RadioLib 8.0 and later retries the read and then returns
 // RADIOLIB_ERR_CHIP_NOT_FOUND, which the interfaces exclude from that fallback, so the radio stays down.
 //
-// LR11x0 oscillator: newer RadioLib also drops from the TCXO to the crystal inside begin(). An interface that does not
+// LR11x0 oscillator: RadioLib 8.0 and later also drops from the TCXO to the crystal inside begin(). An interface that does not
 // notice turns the TCXO back on afterwards, on a board that has none.
 
 #include "RecordingHal.h"
@@ -146,7 +146,7 @@ static void test_lr11x0_tcxo_optional_falls_back_when_the_version_read_fails()
         [&hal](const std::vector<uint8_t> &) {
             if (hal.lastSinceReset(op16(RADIOLIB_LR11X0_CMD_SET_TCXO_MODE)))
                 return true;
-            hal.endReplyTimes(); // the pinned begin() reads the version once and gets here: only that begin() is to lose it
+            hal.endReplyTimes(); // before 8.0 begin() reads the version once and gets here: only that begin() is to lose it
             return false;
         },
         RADIOLIB_LRXXXX_STAT_1_CMD_PERR);
@@ -157,8 +157,8 @@ static void test_lr11x0_tcxo_optional_falls_back_when_the_version_read_fails()
 }
 
 // A crystal board configured for a TCXO, which the chip refuses to turn on. Not modelled as a failed calibration: without
-// paranoid SPI, as we build it, RadioLib sees that one too late to fall back. Either init() fails, as on the pinned
-// RadioLib, or the radio is up on its crystal and the TCXO stays off.
+// paranoid SPI, as we build it, RadioLib sees that one too late to fall back. Either init() fails, as before
+// RadioLib 8.0, or the radio is up on its crystal and the TCXO stays off.
 static void test_lr11x0_init_leaves_the_tcxo_off_after_a_crystal_fallback()
 {
     RecordingHal &hal = lr1121InitHal();
