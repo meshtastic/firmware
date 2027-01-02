@@ -40,7 +40,11 @@ class SX126xInterface : public RadioLibInterface
 
   protected:
     float currentLimit = 140; // Higher OCP limit for SX126x PA
+#if defined(SX126X_DIO3_TCXO_VOLTAGE) && !defined(TCXO_OPTIONAL)
+    float tcxoVoltage = SX126X_DIO3_TCXO_VOLTAGE; // every chip type in initLoRa()'s ladder; TCXO_OPTIONAL sets it per attempt
+#else
     float tcxoVoltage = 0.0;
+#endif
 
     /**
      * The module instance, owned by the chip-specific subclass
