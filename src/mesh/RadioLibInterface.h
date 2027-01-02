@@ -887,8 +887,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     {
         const bool longInterleaving = usesLongInterleaving(cr, numbytes);
         const int16_t err = radio.setCodingRate(cr, longInterleaving);
-        if (err == RADIOLIB_ERR_NONE)
-            longInterleavingOn = longInterleaving;
+        longInterleavingOn = err == RADIOLIB_ERR_NONE && longInterleaving;
         return err;
     }
 
@@ -904,7 +903,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     {
         return needsInterleavingSwitch(numbytes) ? programCodingRate(radio, numbytes) : RADIOLIB_ERR_NONE;
     }
-    bool longInterleavingOn = false; // as last programmed by programCodingRate()
+    bool longInterleavingOn = false; // false also when unsure, after an error: the next frame that wants it sets it again
 
     const char *radioLibErr = "RadioLib err=";
 
