@@ -42,7 +42,6 @@
 #include "detect/ScanI2CTwoWire.h"
 #include <Wire.h>
 #endif
-#include "detect/einkScan.h"
 #include "graphics/Screen.h"
 #include "graphics/ScreenMirror.h"
 #include "main.h"

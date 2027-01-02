@@ -119,19 +119,6 @@ static const uint8_t MISO = PIN_SPI_MISO;
 static const uint8_t SCK = PIN_SPI_SCK;
 
 /*
- * eink display pins
- */
-
-#define PIN_EINK_CS (0 + 26)
-#define PIN_EINK_BUSY (0 + 4)
-#define PIN_EINK_DC (0 + 17)
-#define PIN_EINK_RES (-1)
-#define PIN_EINK_SCLK (0 + 3)
-#define PIN_EINK_MOSI (0 + 30) // also called SDI
-
-// #define USE_EINK
-
-/*
  * Wire Interfaces
  */
 #define WIRE_INTERFACES_COUNT 1
