@@ -559,6 +559,10 @@ void drawSystemScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x
             connection = "HTTP";
         } else if (service->api_state == service->STATE_ETH) {
             connection = "Eth";
+#if MESHTASTIC_ENABLE_FLIPPER_LINK
+        } else if (service->api_state == service->STATE_FLIPPER) {
+            connection = "Flipper";
+#endif
         }
         snprintf(api_state, sizeof(api_state), "App: %s", connection);
 #else
@@ -584,6 +588,10 @@ void drawSystemScreen(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x
             snprintf(api_state, sizeof(api_state), "%s Connected (HTTP)", clientWord);
         } else if (service->api_state == service->STATE_ETH) {
             snprintf(api_state, sizeof(api_state), "%s Connected (Ethernet)", clientWord);
+#if MESHTASTIC_ENABLE_FLIPPER_LINK
+        } else if (service->api_state == service->STATE_FLIPPER) {
+            snprintf(api_state, sizeof(api_state), "%s Connected (Flipper)", clientWord);
+#endif
         }
 #endif
         if (api_state[0] != '\0') {

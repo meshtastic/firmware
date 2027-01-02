@@ -75,6 +75,22 @@ def mtjson_esp32_part(target, source, env):
 env.AddPreAction("mtjson", mtjson_esp32_part)
 
 
+# The Flipper link needs Bluetooth roles that esp32_common turns off, so its build flag brings them along.
+# A #define in variant.h is not visible here; FlipperLink.cpp stops the build in that case.
+def add_flipper_link_sdkconfig(env):
+    defines = env.ParseFlagsExtended(env.get("BUILD_FLAGS", [])).get("CPPDEFINES", [])
+    flags = dict(d if isinstance(d, (list, tuple)) else (d, 1) for d in defines)
+    if str(flags.get("MESHTASTIC_ENABLE_FLIPPER_LINK", 0)) != "1":
+        return
+    config = env.GetProjectConfig()
+    extra = config.get("flipper_link", "custom_sdkconfig").strip()
+    current = env.GetProjectOption("custom_sdkconfig").rstrip("\n")
+    config.set("env:" + env["PIOENV"], "custom_sdkconfig", current + "\n" + extra)
+
+
+add_flipper_link_sdkconfig(env)
+
+
 # ---------------------------------------------------------------------------
 # HybridCompile cache-poisoning workaround (pioarduino platform-espressif32)
 #

@@ -1,6 +1,7 @@
 #include "configuration.h"
 #if !MESHTASTIC_EXCLUDE_BLUETOOTH
 #include "BluetoothCommon.h"
+#include "FlipperLink.h"
 #include "HardwareRNG.h"
 #include "NimbleBluetooth.h"
 #include "PowerFSM.h"
@@ -813,6 +814,11 @@ class NimbleBluetoothServerCallback : public BLEServerCallbacks
 
 void NimbleBluetooth::startAdvertising()
 {
+#if MESHTASTIC_ENABLE_FLIPPER_LINK
+    if (flipperLink && flipperLink->holdsClient())
+        return; // it starts advertising again when the Flipper is gone
+#endif
+
     BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
     pAdvertising->stop();
     pAdvertising->reset();
@@ -849,6 +855,11 @@ void NimbleBluetooth::deinit()
 {
 #ifdef ARCH_ESP32
     LOG_INFO("Disable bluetooth until reboot");
+
+#if MESHTASTIC_ENABLE_FLIPPER_LINK
+    if (flipperLink)
+        flipperLink->shutdown();
+#endif
 
     // BLEDevice::deinit() deletes the BLEServer before nimble_port_stop(); doing that with a live
     // connection dispatches synthesized unsubscribe events into the freed server (LoadProhibited),
@@ -992,6 +1003,12 @@ void NimbleBluetooth::setup()
     bleServer->setCallbacks(&serverCallbacks);
     setupService();
     startAdvertising();
+
+#if MESHTASTIC_ENABLE_FLIPPER_LINK
+    if (!flipperLink)
+        flipperLink = new FlipperLink();
+    flipperLink->setup();
+#endif
 }
 
 void NimbleBluetooth::setupService()

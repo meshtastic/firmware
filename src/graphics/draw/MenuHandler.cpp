@@ -45,6 +45,7 @@
 #endif
 #include "modules/TraceRouteModule.h"
 #include "modules/WaypointModule.h"
+#include "nimble/FlipperLink.h"
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
 #include "WaypointStore.h"
 #endif
@@ -2468,7 +2469,14 @@ void menuHandler::GPSPositionBroadcastMenu()
 
 void menuHandler::bluetoothToggleMenu()
 {
-    static const char *optionsArray[] = {"Back", "Enabled", "Disabled"};
+    static const char *optionsArray[] = {
+        "Back",
+        "Enabled",
+        "Disabled",
+#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+        "Pair Flipper",
+#endif
+    };
     BannerOverlayOptions bannerOptions;
     bannerOptions.message = "Toggle Bluetooth";
     if (currentResolution == ScreenResolution::UltraLow) {
@@ -2476,10 +2484,20 @@ void menuHandler::bluetoothToggleMenu()
     }
     bannerOptions.optionsArrayPtr = optionsArray;
     bannerOptions.optionsCount = 3;
+#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    if (flipperLink && flipperLink->isRunning())
+        bannerOptions.optionsCount = 4;
+#endif
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == 0)
             return;
-        else if (selected != (config.bluetooth.enabled ? 1 : 2)) {
+#if MESHTASTIC_ENABLE_FLIPPER_LINK && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+        if (selected == 3) {
+            flipperLink->startPairing();
+            return;
+        }
+#endif
+        if (selected != (config.bluetooth.enabled ? 1 : 2)) {
             InputEvent event = {.inputEvent = (input_broker_event)170, .kbchar = 170, .touchX = 0, .touchY = 0};
             inputBroker->injectInputEvent(&event);
         }

@@ -104,6 +104,7 @@ static inline bool isAPIConnected(uint8_t state)
         /* STATE_PACKET  */ true,
         /* STATE_HTTP    */ true,
         /* STATE_ETH     */ true,
+        /* STATE_FLIPPER */ true,
     };
     return state < sizeof(connectedStates) ? connectedStates[state] : false;
 }

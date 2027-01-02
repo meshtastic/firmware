@@ -444,6 +444,10 @@ void PhoneAPI::close()
         service->api_state = service->STATE_DISCONNECTED;
     else if (service->api_state == service->STATE_ETH && api_type == TYPE_ETH)
         service->api_state = service->STATE_DISCONNECTED;
+#if MESHTASTIC_ENABLE_FLIPPER_LINK
+    else if (service->api_state == service->STATE_FLIPPER && api_type == TYPE_FLIPPER)
+        service->api_state = service->STATE_DISCONNECTED;
+#endif
 
     if (state != STATE_SEND_NOTHING) {
         state = STATE_SEND_NOTHING;
@@ -1260,6 +1264,10 @@ void PhoneAPI::sendConfigComplete()
         service->api_state = service->STATE_HTTP;
     } else if (api_type == TYPE_ETH) {
         service->api_state = service->STATE_ETH;
+#if MESHTASTIC_ENABLE_FLIPPER_LINK
+    } else if (api_type == TYPE_FLIPPER) {
+        service->api_state = service->STATE_FLIPPER;
+#endif
     }
 
 #if defined(MESHTASTIC_ENCRYPTED_STORAGE) && defined(MESHTASTIC_PHONEAPI_ACCESS_CONTROL)
