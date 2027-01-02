@@ -5,7 +5,7 @@
     },
     "core": "nRF5",
     "cpu": "cortex-m4",
-    "extra_flags": "-DARDUINO_WIO_WM1110 -DNRF52840_XXAA",
+    "extra_flags": "-DNRF52840_XXAA",
     "f_cpu": "64000000L",
     "mcu": "nrf52840",
     "variant": "Seeed_WIO_WM1110",
