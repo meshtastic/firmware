@@ -205,7 +205,7 @@
 #define HW_VENDOR meshtastic_HardwareModel_T_LORA_PAGER
 #elif defined(HELTEC_V4)
 #define HW_VENDOR meshtastic_HardwareModel_HELTEC_V4
-#elif defined(M5STACK_UNITC6L)
+#elif defined(M5STACK_UNITC6L) && !defined(ARDUINO_NESSO_N1)
 #define HW_VENDOR meshtastic_HardwareModel_M5STACK_C6L
 #elif defined(HELTEC_WIRELESS_TRACKER_V2)
 #define HW_VENDOR meshtastic_HardwareModel_HELTEC_WIRELESS_TRACKER_V2
