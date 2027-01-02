@@ -156,6 +156,9 @@ static void assertSx126xGfskFrame(const RecordingHal &hal, Sx12xxModel &chip)
                          RADIOLIB_SX126X_GFSK_PACKET_VARIABLE, 0xFF, RADIOLIB_SX126X_GFSK_CRC_2_BYTE_INV,
                          RADIOLIB_SX126X_GFSK_WHITENING_ON});
     TEST_ASSERT_EQUAL_HEX8(0x38, chip.read(RADIOLIB_SX126X_REG_OCP_CONFIGURATION, 1)[0]); // 140 mA; beginFSK() sets 60
+    // Flags on: RX done, sync word, header, header error, CRC error, timeout, and not the preamble, which noise sets off.
+    // On the interrupt pin: RX done.
+    assertLastSent(hal, {RADIOLIB_SX126X_CMD_SET_DIO_IRQ_PARAMS, 0x02, 0x7A, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00});
 }
 
 static void test_sx126x_interface_sets_the_chip_up_for_each_gfsk_preset()

@@ -675,8 +675,9 @@ int16_t SX126xInterface::startGfskRx()
 {
     // lora.startReceive() in its two halves. Staging sends RadioLib's own packet params, whose preamble detector is as
     // long as the whole preamble, so one bad bit there loses the frame. The datasheet (6.2.2.1) recommends 8 or 16 bits.
-    const RadioLibIrqFlags_t irqFlags =
-        MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS | (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID); // what isActivelyReceiving() looks for
+    // The sync word is what isActivelyReceiving() looks for. Not the preamble: a 16-bit one turns up in noise about once a
+    // second, and its flag, latched, would keep updateNoiseFloor() from sampling.
+    const RadioLibIrqFlags_t irqFlags = RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID);
     RadioModeConfig_t cfg = {
         .receive = {
             .timeout = RADIOLIB_SX126X_RX_TIMEOUT_INF, .irqFlags = irqFlags, .irqMask = RADIOLIB_IRQ_RX_DEFAULT_MASK, .len = 0}};
