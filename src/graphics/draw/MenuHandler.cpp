@@ -584,6 +584,11 @@ static BannerOverlayOptions buildRegionPresetBanner()
         const meshtastic_Config_LoRaConfig_ModemPreset *presets = myRegion->getAvailablePresets();
         size_t numPresets = myRegion->getNumPresets();
         for (size_t i = 0; i < numPresets && count < MAX_PRESET_OPTIONS; ++i) {
+#if !MESHTASTIC_EXCLUDE_FAST_MODEM
+            if (isFastModemPreset(presets[i]) &&
+                !(RadioLibInterface::instance && RadioLibInterface::instance->canRunPreset(config.lora.region, presets[i])))
+                continue; // GFSK, on a radio without it
+#endif
             const char *name = DisplayFormatters::getModemPresetDisplayName(presets[i], false, true);
             strncpy(presetLabelBuf[count], name, sizeof(presetLabelBuf[count]) - 1);
             presetLabelBuf[count][sizeof(presetLabelBuf[count]) - 1] = '\0';
