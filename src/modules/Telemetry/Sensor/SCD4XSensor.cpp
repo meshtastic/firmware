@@ -88,7 +88,7 @@ bool SCD4XSensor::getMetrics(meshtastic_Telemetry *measurement)
     while (!dataReady && (dataReadyTries < SCD4X_MAX_RETRIES)) {
         error = scd4x.getDataReadyStatus(dataReady);
         if (error != SCD4X_NO_ERROR || !dataReady) {
-            LOG_WARN("%s: Error collecting data. Retrying", sensorName);
+            LOG_WARN("%s: Error collecting data (error %u, ready %u). Retrying", sensorName, error, dataReady);
             delay(100);
             dataReadyTries++;
         }
@@ -191,6 +191,7 @@ bool SCD4XSensor::startMeasurement()
         }
 
         state = SCD4X_MEASUREMENT;
+        co2MeasureStarted = millis(); // also at init, which starts measuring without wakeUp()
         return true;
     } else {
         LOG_ERROR("%s: Can't start measurement mode", sensorName);
@@ -676,8 +677,7 @@ uint32_t SCD4XSensor::wakeUp()
 #endif /* SCD4X_I2C_CLOCK_SPEED */
 
     if (startMeasurement()) {
-        co2MeasureStarted = millis();
-        return SCD4X_WARMUP_MS;
+        return lowPower ? SCD4X_LOW_POWER_WARMUP_MS : SCD4X_WARMUP_MS;
     }
 
     return 0;
@@ -719,9 +719,22 @@ int32_t SCD4XSensor::pendingForReadyMs()
     uint32_t sinceCO2MeasureStarted = millis() - co2MeasureStarted;
     LOG_DEBUG("%s: Since measure started: %ums", sensorName, sinceCO2MeasureStarted);
 
-    if (sinceCO2MeasureStarted < SCD4X_WARMUP_MS) {
+    const uint32_t warmupMs = lowPower ? SCD4X_LOW_POWER_WARMUP_MS : SCD4X_WARMUP_MS;
+    if (sinceCO2MeasureStarted < warmupMs) {
         LOG_INFO("%s: not enough time since measurement start", sensorName);
-        return SCD4X_WARMUP_MS - sinceCO2MeasureStarted;
+        return warmupMs - sinceCO2MeasureStarted;
+    }
+    // Past the warm-up: wait for the sensor's own data-ready flag, up to one more measurement period
+    if (state == SCD4X_MEASUREMENT && sinceCO2MeasureStarted < 2 * warmupMs) {
+#ifdef SCD4X_I2C_CLOCK_SPEED
+        ReClockI2CGuard clockGuard(reClockI2C, SCD4X_I2C_CLOCK_SPEED);
+#endif /* SCD4X_I2C_CLOCK_SPEED */
+        bool dataReady = false;
+        const uint16_t error = scd4x.getDataReadyStatus(dataReady);
+        if (error != SCD4X_NO_ERROR || !dataReady) {
+            LOG_DEBUG("%s: no data yet %ums after start (error %u)", sensorName, sinceCO2MeasureStarted, error);
+            return 1000;
+        }
     }
     return 0;
 }

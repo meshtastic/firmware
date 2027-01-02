@@ -80,6 +80,7 @@
 #endif
 #if HAS_TELEMETRY
 #include "modules/Telemetry/DeviceTelemetry.h"
+#include "modules/Telemetry/TelemetryHistoryModule.h"
 #endif
 #if HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "main.h"
@@ -273,6 +274,7 @@ void setupModules()
 #endif
 #if HAS_TELEMETRY
     new DeviceTelemetryModule();
+    new TelemetryHistoryModule();
 #endif
 #if HAS_TELEMETRY && HAS_SENSOR && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
     if (moduleConfig.has_telemetry &&

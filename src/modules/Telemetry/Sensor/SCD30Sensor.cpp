@@ -34,6 +34,9 @@ bool SCD30Sensor::initDevice(TwoWire *bus, ScanI2C::FoundDevice *dev)
         LOG_WARN("%s: Can't determine ASC state", sensorName);
     }
 
+    // Kept by the sensor across power cycles: the first reading after a start takes this long
+    getMeasurementInterval(measurementInterval);
+
     if (state == SCD30_MEASUREMENT) {
         status = 1;
     } else {
@@ -133,6 +136,7 @@ bool SCD30Sensor::startMeasurement()
         LOG_INFO("%s: Started measurement mode", sensorName);
 
         state = SCD30_MEASUREMENT;
+        measureStarted = millis();
         return true;
     } else {
         LOG_ERROR("%s: Can't start measurement mode", sensorName);
@@ -383,6 +387,11 @@ int32_t SCD30Sensor::wakeUpTimeMs()
 
 int32_t SCD30Sensor::pendingForReadyMs()
 {
+    // Measuring restarts at every boot, deep sleep included: the first reading takes one measurement interval
+    const uint32_t firstReadingMs = measurementInterval * 1000UL + 1000;
+    const uint32_t sinceStartedMs = millis() - measureStarted;
+    if (state == SCD30_MEASUREMENT && sinceStartedMs < firstReadingMs)
+        return firstReadingMs - sinceStartedMs;
     return 0;
 }
 
