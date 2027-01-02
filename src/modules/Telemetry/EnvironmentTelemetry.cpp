@@ -843,10 +843,15 @@ meshtastic_MeshPacket *EnvironmentTelemetryModule::allocReply()
         }
         // Check for a request for environment metrics
         if (decoded->which_variant == meshtastic_Telemetry_environment_metrics_tag) {
+            if (isReplyTooSoon(req, lastReplyMs)) {
+                LOG_DEBUG("Skip Environment telemetry reply: sent one <3min ago");
+                ignoreRequest = true; // no reply and no NAK
+                return NULL;
+            }
             meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
             if (getEnvironmentTelemetry(&m)) {
                 LOG_INFO("Environment telemetry reply to request");
-                return allocDataProtobuf(m);
+                return trackReply(req, allocDataProtobuf(m), lastReplyMs);
             } else {
                 return NULL;
             }

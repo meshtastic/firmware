@@ -47,6 +47,28 @@ class BaseTelemetryModule
         return true;
     }
 
+    /// True if a request must stay unanswered because this kind of metrics went out less than 3 minutes ago.
+    /// A SENSOR always answers, and so does any node to its own client.
+    static bool isReplyTooSoon(const meshtastic_MeshPacket &req, uint32_t lastReplyMs)
+    {
+        if (isFromUs(&req) || config.device.role == meshtastic_Config_DeviceConfig_Role_SENSOR)
+            return false;
+        // Not Throttle: it reads the raw clock, which is behind a stamp taken on the tick where the clock is 0
+        return lastReplyMs && Time::stampMillis() - lastReplyMs < MIN_REPLY_INTERVAL_MS;
+    }
+
+    /// Note a reply that goes out on the mesh in lastReplyMs, and pass it through
+    static meshtastic_MeshPacket *trackReply(const meshtastic_MeshPacket &req, meshtastic_MeshPacket *reply,
+                                             uint32_t &lastReplyMs)
+    {
+        if (reply && !isFromUs(&req))
+            lastReplyMs = Time::stampMillis();
+        return reply;
+    }
+
+    static constexpr uint32_t MIN_REPLY_INTERVAL_MS = 3 * 60 * 1000;
+    uint32_t lastReplyMs = 0; // last reply to a mesh request, 0 = none yet
+
     // While sleepOnNextExecution is pending, counts how often the deep sleep was postponed
     // because doPreflightSleep() vetoed it (e.g. radio still transmitting)
     uint32_t preflightSleepDeferrals = 0;

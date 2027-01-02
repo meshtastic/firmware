@@ -90,11 +90,21 @@ meshtastic_MeshPacket *DeviceTelemetryModule::allocReply()
         }
         // Check for a request for device metrics
         if (decoded->which_variant == meshtastic_Telemetry_device_metrics_tag) {
+            if (isReplyTooSoon(req, lastReplyMs)) {
+                LOG_DEBUG("Skip Device telemetry reply: sent one <3min ago");
+                ignoreRequest = true; // no reply and no NAK
+                return NULL;
+            }
             LOG_INFO("Device telemetry reply to request");
-            return allocDataProtobuf(getDeviceTelemetry());
+            return trackReply(req, allocDataProtobuf(getDeviceTelemetry()), lastReplyMs);
         } else if (decoded->which_variant == meshtastic_Telemetry_local_stats_tag) {
+            if (isReplyTooSoon(req, lastStatsReplyMs)) {
+                LOG_DEBUG("Skip LocalStats reply: sent one <3min ago");
+                ignoreRequest = true; // no reply and no NAK
+                return NULL;
+            }
             LOG_INFO("Device telemetry reply w/ LocalStats to request");
-            return allocDataProtobuf(getLocalStatsTelemetry());
+            return trackReply(req, allocDataProtobuf(getLocalStatsTelemetry()), lastStatsReplyMs);
         }
     }
     return NULL;
