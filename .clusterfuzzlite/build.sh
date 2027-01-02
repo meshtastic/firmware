@@ -13,25 +13,15 @@ LDFLAGS=-lpthread cmake -S "$SRC/yaml-cpp" -B "$WORK/yaml-cpp/$SANITIZER" \
 cmake --build "$WORK/yaml-cpp/$SANITIZER" -j "$NPROC"
 cmake --install "$WORK/yaml-cpp/$SANITIZER" --prefix /usr
 
-cmake -S "$SRC/orcania" -B "$WORK/orcania/$SANITIZER" \
-	-DBUILD_STATIC=ON
-cmake --build "$WORK/orcania/$SANITIZER" -j "$NPROC"
-cmake --install "$WORK/orcania/$SANITIZER" --prefix /usr
-
-cmake -S "$SRC/yder" -B "$WORK/yder/$SANITIZER" \
-	-DBUILD_STATIC=ON -DWITH_JOURNALD=OFF
-cmake --build "$WORK/yder/$SANITIZER" -j "$NPROC"
-cmake --install "$WORK/yder/$SANITIZER" --prefix /usr
-
-cmake -S "$SRC/ulfius" -B "$WORK/ulfius/$SANITIZER" \
-	-DBUILD_STATIC=ON -DWITH_JANSSON=OFF -DWITH_CURL=OFF -DWITH_WEBSOCKET=OFF
-cmake --build "$WORK/ulfius/$SANITIZER" -j "$NPROC"
-cmake --install "$WORK/ulfius/$SANITIZER" --prefix /usr
+cmake -S "$SRC/libwebsockets" -B "$WORK/libwebsockets/$SANITIZER" \
+	-DCMAKE_INSTALL_PREFIX=/usr -DLWS_WITH_SHARED=OFF -DLWS_WITHOUT_TESTAPPS=ON -DDISABLE_WERROR=ON
+cmake --build "$WORK/libwebsockets/$SANITIZER" -j "$NPROC"
+cmake --install "$WORK/libwebsockets/$SANITIZER" --prefix /usr
 
 cd "$SRC/firmware"
 
 PLATFORMIO_EXTRA_SCRIPTS=$(echo -e "pre:.clusterfuzzlite/platformio-clusterfuzzlite-pre.py\npost:.clusterfuzzlite/platformio-clusterfuzzlite-post.py")
-STATIC_LIBS=$(pkg-config --libs --static libulfius openssl libgpiod yaml-cpp jsoncpp bluez --silence-errors)
+STATIC_LIBS=$(pkg-config --libs --static libwebsockets openssl libgpiod yaml-cpp jsoncpp bluez --silence-errors)
 export PLATFORMIO_EXTRA_SCRIPTS
 export STATIC_LIBS
 export PLATFORMIO_WORKSPACE_DIR="$WORK/pio/$SANITIZER"

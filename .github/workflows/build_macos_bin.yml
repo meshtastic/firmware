@@ -46,7 +46,7 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: >
           brew install
-          platformio yaml-cpp libuv openssl@3 libusb argp-standalone pkg-config ulfius jsoncpp
+          platformio yaml-cpp libuv openssl@3 libusb argp-standalone pkg-config libwebsockets jsoncpp
 
       - name: Save Homebrew cache
         if: env.SAVE_CACHE == 'true' && steps.brew-cache.outputs.cache-hit != 'true'

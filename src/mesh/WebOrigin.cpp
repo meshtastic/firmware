@@ -170,7 +170,7 @@ bool webHostAllowed(const char *host)
     configuredHostName(config.network.web_allowed_origin, configuredName, sizeof(configuredName));
 #ifdef ARCH_PORTDUINO
     char hostname[256] = {0};
-#ifndef _WIN32 // Windows builds have no web server (PiWebServer needs ulfius)
+#ifndef _WIN32 // Windows builds have no web server (PiWebServer needs libwebsockets)
     if (gethostname(hostname, sizeof(hostname) - 1) != 0)
         hostname[0] = '\0';
 #endif

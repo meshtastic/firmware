@@ -5,7 +5,7 @@
 // BLE peripheral support for meshtasticd, implemented against BlueZ's D-Bus
 // GATT, advertising and agent APIs via sdbus-c++. Compiled only on Linux hosts
 // with the sdbus-c++ dev package present (same optional-dependency idiom as the
-// ulfius webserver); everywhere else this header is empty and HAS_BLUETOOTH
+// libwebsockets webserver); everywhere else this header is empty and HAS_BLUETOOTH
 // stays 0.
 #if defined(ARCH_PORTDUINO) && defined(PORTDUINO_LINUX_HARDWARE) && __has_include(<sdbus-c++/sdbus-c++.h>)
 
