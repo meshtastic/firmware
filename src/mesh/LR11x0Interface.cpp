@@ -318,6 +318,8 @@ template <typename T> bool LR11x0Interface<T>::init()
         applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
         res = lora.setCRC(2);
     }
+    if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
 
     // FIXME: May want to set depending on a definition, currently all LR1110 variant files use the DC-DC regulator option
     if (res == RADIOLIB_ERR_NONE)
@@ -390,7 +392,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setCodingRate(cr, cr != 7); // use long interleaving except if CR is 4/7 which doesn't support it
+    err = programCodingRate(lora);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("LR11x0 setCodingRate(%u) %s%d", cr, radioLibErr, err);
         return err;
@@ -585,6 +587,12 @@ template <typename T> void LR11x0Interface<T>::configHardwareForSend()
     rxArmedBeforeTxDone = false;
 #endif
     RadioLibInterface::configHardwareForSend();
+}
+
+template <typename T> int16_t LR11x0Interface<T>::launchTransmit(size_t numbytes)
+{
+    const int16_t err = matchInterleavingTo(lora, numbytes);
+    return err != RADIOLIB_ERR_NONE ? err : RadioLibInterface::launchTransmit(numbytes);
 }
 
 // For power draw measurements, helpful to force radio to stay sleeping

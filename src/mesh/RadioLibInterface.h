@@ -668,6 +668,32 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         return computed / 1000;
     }
 
+    /// Long interleaving has no 4/7, and with the CRC on carries at most 253 bytes (LR1110 UM V2.3 SetModulationParams
+    /// note 2, LR20xx DS V2.2 LORA_PL_LR2; on SX1280 only at 4/8, DS V3.3).
+    static constexpr size_t MAX_LONG_INTERLEAVED_LEN = 253;
+    static constexpr bool usesLongInterleaving(uint8_t cr, size_t numbytes)
+    {
+        return cr != 7 && numbytes <= MAX_LONG_INTERLEAVED_LEN;
+    }
+
+    /// Program cr with the interleaving a frame of numbytes needs. begin() always leaves long interleaving off, so this
+    /// must follow every begin().
+    template <typename R> int16_t programCodingRate(R &radio, size_t numbytes = 0)
+    {
+        const bool longInterleaving = usesLongInterleaving(cr, numbytes);
+        const int16_t err = radio.setCodingRate(cr, longInterleaving);
+        if (err == RADIOLIB_ERR_NONE)
+            longInterleavingOn = longInterleaving;
+        return err;
+    }
+
+    /// Before a TX. Costs no SPI except on a frame too long for long interleaving, and on the next one that is not.
+    template <typename R> int16_t matchInterleavingTo(R &radio, size_t numbytes)
+    {
+        return usesLongInterleaving(cr, numbytes) == longInterleavingOn ? RADIOLIB_ERR_NONE : programCodingRate(radio, numbytes);
+    }
+    bool longInterleavingOn = false; // as last programmed by programCodingRate()
+
     const char *radioLibErr = "RadioLib err=";
 
     /// TCXO_STARTUP_DELAY_US, or Lora.DIO3_TCXO_DELAY_US on Portduino
