@@ -4753,8 +4753,7 @@ void NodeDB::updateFrom(const meshtastic_MeshPacket &mp, const RxContext *rx)
         // conservative direction. This intentionally does not agree with the `hopsAway >= 0`
         // gate below, which rejects the same -1 rather than storing it as a fabricated 0 -
         // the histogram and the stored hops_away serve different purposes.
-        if (isLoraTransport(mp.transport_mechanism) && !mp.via_mqtt &&
-            hopScalingModule) {
+        if (isLoraTransport(mp.transport_mechanism) && !mp.via_mqtt && hopScalingModule) {
             uint8_t hopCount = std::max(int8_t(0), getHopsAway(mp));
             hopScalingModule->samplePacketForHistogram(mp.from, hopCount);
         }

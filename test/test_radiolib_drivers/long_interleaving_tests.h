@@ -190,7 +190,8 @@ static void test_a_refused_switch_is_tried_again_for_the_next_long_frame()
     auto &iface = startedInterface<LR1121Interface>(kLr1121, hal, 5);
     static bool refuse;
     refuse = true;
-    hal.rejectUnless(kLr1121.setModulation, [](const std::vector<uint8_t> &) { return !refuse; }, RADIOLIB_LRXXXX_STAT_1_CMD_PERR);
+    hal.rejectUnless(
+        kLr1121.setModulation, [](const std::vector<uint8_t> &) { return !refuse; }, RADIOLIB_LRXXXX_STAT_1_CMD_PERR);
     TEST_ASSERT_NOT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.launchTransmit(255));
     refuse = false;
     hal.transactions.clear();
