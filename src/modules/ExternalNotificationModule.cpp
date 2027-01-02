@@ -92,6 +92,12 @@ int32_t ExternalNotificationModule::runOnce()
         reportNotifyStatus();
 #endif
         uint32_t delay = EXT_NOTIFICATION_MODULE_OUTPUT_MS;
+        if (ringtoneRequested && Throttle::hasElapsed(ringtoneStartedAt, ringtoneDurationMs)) {
+            ringtoneRequested = false;
+            // A buzzer alert that arrived meanwhile owns the sound now and ends it on its own terms
+            if (!buzzerShouldAlert)
+                stopRingtone();
+        }
         bool isRtttlPlaying = rtttl::isPlaying();
 #ifdef HAS_I2S
         // audioThread->isPlaying() also handles actually playing the RTTTL, needs to be called in loop
@@ -103,11 +109,18 @@ int32_t ExternalNotificationModule::runOnce()
         // isNagging is the armed flag; nagCycleCutoff is only a deadline while it is set, so
         // short-circuit before the comparison. `millis() + durationMs` can land on any value.
         const bool nagWindowExpired = !isNagging || Throttle::deadlinePassed(nagCycleCutoff);
-        if (nagWindowExpired && !isRtttlPlaying) {
+        if (nagWindowExpired && !isRtttlPlaying && !ringtoneRequested) {
             // Turn off external notification immediately when timeout is reached, regardless of song state
             ExternalNotificationModule::stopNow();
             isNagging = false;
             return INT32_MAX; // save cycles till we're needed again
+        }
+        if (nagWindowExpired && isNagging && ringtoneRequested) {
+            // The alert is over but the ringtone is not, so end only the alert's share of the outputs
+            isNagging = false;
+            buzzerShouldAlert = false;
+            setExternalState(0, false);
+            setExternalState(1, false);
         }
 
         // If the output is turned on, turn it back off after the given period of time.
@@ -167,7 +180,7 @@ int32_t ExternalNotificationModule::runOnce()
         if (moduleConfig.external_notification.use_i2s_as_buzzer) {
             if (audioThread->isPlaying()) {
                 // Continue playing
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+            } else if (ringtoneRequested || (isNagging && !Throttle::deadlinePassed(nagCycleCutoff))) {
                 audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
             }
             // we need fast updates to play the RTTTL
@@ -176,10 +189,13 @@ int32_t ExternalNotificationModule::runOnce()
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52) && !MESHTASTIC_EXCLUDE_RTTTL
         // Play RTTTL over the I2S speaker (no piezo on this board).
-        if (canBuzz() && buzzerShouldAlert) {
+        // A client's request goes to the PWM buzzer instead when one is configured.
+        const bool speakerRequested =
+            ringtoneRequested && !(moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio);
+        if (canBuzz() && (buzzerShouldAlert || speakerRequested)) {
             if (nrf52RtttlPlayer.isPlaying()) {
                 nrf52RtttlPlayer.play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+            } else if (speakerRequested || (isNagging && !Throttle::deadlinePassed(nagCycleCutoff))) {
                 nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
             }
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
@@ -187,10 +203,11 @@ int32_t ExternalNotificationModule::runOnce()
 #endif
 #if !MESHTASTIC_EXCLUDE_RTTTL
         // now let the PWM buzzer play
-        if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio && canBuzz() && buzzerShouldAlert) {
+        if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio && canBuzz() &&
+            (buzzerShouldAlert || ringtoneRequested)) {
             if (rtttl::isPlaying()) {
                 rtttl::play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+            } else if (ringtoneRequested || (isNagging && !Throttle::deadlinePassed(nagCycleCutoff))) {
                 // start the song again if we have time left
                 rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
             }
@@ -198,6 +215,20 @@ int32_t ExternalNotificationModule::runOnce()
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
         }
 #endif
+
+        if (ringtoneRequested) {
+            // A plain GPIO buzzer has no melody, so pulse it; an alert's nag cycle already does that
+            if (!isNagging && !moduleConfig.external_notification.use_pwm &&
+                !moduleConfig.external_notification.use_i2s_as_buzzer) {
+                const uint32_t pulseMs = moduleConfig.external_notification.output_ms
+                                             ? moduleConfig.external_notification.output_ms
+                                             : EXT_NOTIFICATION_MODULE_OUTPUT_MS;
+                if (Throttle::hasElapsed(externalTurnedOn[2], pulseMs))
+                    setExternalState(2, !getExternal(2));
+                delay = min(delay, Throttle::remainingMs(externalTurnedOn[2], pulseMs));
+            }
+            delay = min(delay, Throttle::remainingMs(ringtoneStartedAt, ringtoneDurationMs));
+        }
 
         return delay;
     }
@@ -300,21 +331,33 @@ bool ExternalNotificationModule::getExternal(uint8_t index)
 // Allow other firmware components to determine whether a notification is ongoing
 bool ExternalNotificationModule::nagging()
 {
-    return isNagging;
+    return isNagging || ringtoneRequested;
+}
+
+void ExternalNotificationModule::stopRingtone()
+{
+    rtttl::stop();
+#ifdef HAS_I2S
+    audioThread->stop();
+    // GPIO0 is used as mclk for I2S audio and set to OUTPUT by the sound library
+    // T-Deck uses GPIO0 as trackball button, so restore the mode
+#if defined(T_DECK) || (defined(BUTTON_PIN) && BUTTON_PIN == 0)
+    pinMode(0, INPUT);
+#endif
+#endif
+#if defined(HAS_I2S_SPEAKER_NRF52)
+    nrf52RtttlPlayer.stop();
+#endif
+    // An active alert's nag cycle drives this output, and writing it would also darken the RGB LED
+    if (!isNagging)
+        setExternalState(2, false);
 }
 
 void ExternalNotificationModule::stopNow()
 {
     LOG_INFO("Turning off external notification: ");
     LOG_INFO("Stop RTTTL playback");
-    rtttl::stop();
-#ifdef HAS_I2S
-    LOG_INFO("Stop audioThread playback");
-    audioThread->stop();
-#endif
-#if defined(HAS_I2S_SPEAKER_NRF52)
-    nrf52RtttlPlayer.stop();
-#endif
+    stopRingtone();
     // Turn off all outputs
     LOG_INFO("Turning off setExternalStates");
     for (int i = 0; i < 3; i++) {
@@ -329,15 +372,8 @@ void ExternalNotificationModule::stopNow()
     // Prevent the state machine from immediately re-triggering outputs after a manual stop.
     // Clearing isNagging disarms the cycle; nagCycleCutoff is never read without it.
     isNagging = false;
+    ringtoneRequested = false;
     buzzerShouldAlert = false;
-
-#ifdef HAS_I2S
-    // GPIO0 is used as mclk for I2S audio and set to OUTPUT by the sound library
-    // T-Deck uses GPIO0 as trackball button, so restore the mode
-#if defined(T_DECK) || (defined(BUTTON_PIN) && BUTTON_PIN == 0)
-    pinMode(0, INPUT);
-#endif
-#endif
 }
 
 ExternalNotificationModule::ExternalNotificationModule()
@@ -614,6 +650,12 @@ AdminMessageHandleResult ExternalNotificationModule::handleAdminMessageForModule
         this->handleSetRingtone(request->set_canned_message_module_messages);
         result = AdminMessageHandleResult::HANDLED;
         break;
+
+    case meshtastic_AdminMessage_play_ringtone_seconds_tag:
+        LOG_INFO("Client playing ringtone for %u s", request->play_ringtone_seconds);
+        this->handlePlayRingtone(request->play_ringtone_seconds);
+        result = AdminMessageHandleResult::HANDLED;
+        break;
 #endif
 
     default:
@@ -647,14 +689,36 @@ void ExternalNotificationModule::handleSetRingtone(const char *from_msg)
         nodeDB->saveProto(rtttlConfigFile, meshtastic_RTTTLConfig_size, &meshtastic_RTTTLConfig_msg, &rtttlConfig);
     }
 }
+
+void ExternalNotificationModule::handlePlayRingtone(uint32_t seconds)
+{
+    // Zero is off, even if the module was disabled after playback started
+    if (seconds == 0) {
+        stopNow();
+        return;
+    }
+
+    if (!moduleConfig.external_notification.enabled || !canBuzz()) {
+        LOG_INFO("Ringtone skipped: external notification disabled or buzzer mode forbids it");
+        return;
+    }
+
+    stopNow(); // restart from the beginning
+
+    ringtoneStartedAt = millis();
+    ringtoneDurationMs = min(seconds, (uint32_t)(UINT32_MAX / 1000)) * 1000;
+    ringtoneRequested = true;
+    triggerBuzzerOutput();
+    setIntervalFromNow(0); // runOnce() repeats the ringtone and ends it on time
+}
 #endif
 
 #if !MESHTASTIC_EXCLUDE_INPUTBROKER
 int ExternalNotificationModule::handleInputEvent(const InputEvent *event)
 {
-    // Testing the deadline instead of isNagging was true at boot, and the non-zero return
+    // Testing the deadline instead of the armed flags was true at boot, and the non-zero return
     // swallowed the first input event from every later observer.
-    if (isNagging) {
+    if (nagging()) {
         stopNow();
         return 1;
     }
