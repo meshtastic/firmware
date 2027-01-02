@@ -178,6 +178,6 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     bool restartReceiveFromTask() override;
 
     /// The TCXO Vref that init() settled on, so reinitChip() can begin() with the same oscillator setup
-    float resolvedTcxoVoltage = 0;
+    RadioLibTCXOVoltage_t resolvedTcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
 };
 #endif

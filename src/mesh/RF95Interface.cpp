@@ -205,7 +205,7 @@ bool RF95Interface::reinitChip()
         power = 17;
 #endif
 
-    int res = lora->begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength);
+    int res = lora->begin(loraBeginConfig());
     LOG_INFO("RF95 init result %d", res);
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
         return false;
@@ -215,7 +215,7 @@ bool RF95Interface::reinitChip()
     LOG_INFO("Power output set to %d", power);
 
     if (res == RADIOLIB_ERR_NONE)
-        res = lora->setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+        res = lora->setCRC(true);
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("RF95 re-init failed %s%d", radioLibErr, res);
@@ -236,7 +236,7 @@ int16_t RF95Interface::programModemParams()
         return err;
     }
 
-    err = lora->setBandwidth(bw);
+    err = lora->setBandwidth(radioLibBwHz(bw));
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("RF95 setBandwidth(%.1f) %s%d", bw, radioLibErr, err);
         return err;
@@ -254,7 +254,7 @@ int16_t RF95Interface::programModemParams()
         return err;
     }
 
-    err = lora->setCurrentLimit(currentLimit);
+    err = lora->setCurrentLimit((uint8_t)currentLimit);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("RF95 setCurrentLimit %s%d", radioLibErr, err);
         return err;
@@ -266,7 +266,7 @@ int16_t RF95Interface::programModemParams()
         return err;
     }
 
-    err = lora->setFrequency(getFreq());
+    err = lora->setFrequency(radioLibFreqHz(getFreq()));
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("RF95 setFrequency(%.3f) %s%d", getFreq(), radioLibErr, err);
         return err;
@@ -331,7 +331,7 @@ void RF95Interface::addReceiveMetadata(meshtastic_MeshPacket *mp)
     mp->rx_snr = lora->getSNR();
     mp->rx_rssi = lround(lora->getRSSI());
     mp->has_rx_rssi = true; // rx_rssi has explicit presence - a genuine reading must be marked present to survive encoding
-    LOG_DEBUG_RADIO("Corrected frequency offset: %f", lora->getFrequencyError());
+    LOG_DEBUG_RADIO("Corrected frequency offset: %d Hz", (int)lora->getFrequencyError());
 }
 
 int16_t RF95Interface::trySetStandby()
@@ -401,7 +401,7 @@ bool RF95Interface::isChannelActive()
     if (result == RADIOLIB_ERR_NONE) {
         result = lora->scanChannel();
 
-        if (result == RADIOLIB_PREAMBLE_DETECTED) {
+        if (result == RADIOLIB_LORA_DETECTED) {
             // LOG_DEBUG("Channel is busy");
             return true;
         }

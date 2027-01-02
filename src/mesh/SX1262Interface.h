@@ -17,7 +17,11 @@ class SX1262Interface : public SX126xInterface
 
     int16_t beginChip(bool useRegulatorLDO) override
     {
-        return chip.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage, useRegulatorLDO);
+        // RadioLib 8.0 takes the TCXO Vref and the regulator choice off begin()'s argument list: both are
+        // members that begin() reads.
+        chip.tcxoVoltage = radioLibTcxoVoltage(tcxoVoltage);
+        chip.useRegulatorLDO = useRegulatorLDO;
+        return chip.begin(loraBeginConfig());
     }
 
 #ifdef SX126X_NO_POWER_OPTIMIZATION_TABLE

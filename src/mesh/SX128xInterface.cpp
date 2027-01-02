@@ -87,7 +87,7 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
     preambleLength = 12; // 12 is the default for this chip, 32 does not RX at all
 
-    int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength);
+    int res = lora.begin(loraBeginConfig());
     // \todo Display actual typename of the adapter, not just `SX128x`
     LOG_INFO("SX128x init result %d", res);
     if (res == RADIOLIB_ERR_CHIP_NOT_FOUND || res == RADIOLIB_ERR_SPI_CMD_FAILED)
@@ -154,7 +154,7 @@ template <typename T> int16_t SX128xInterface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setBandwidth(bw);
+    err = lora.setBandwidth(radioLibBwHz(bw));
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX128X setBandwidth(%.1f) %s%d", bw, radioLibErr, err);
         return err;
@@ -178,7 +178,7 @@ template <typename T> int16_t SX128xInterface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setFrequency(getFreq());
+    err = lora.setFrequency(radioLibFreqHz(getFreq()));
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX128X setFrequency(%.3f) %s%d", getFreq(), radioLibErr, err);
         return err;
@@ -314,7 +314,7 @@ template <typename T> void SX128xInterface<T>::addReceiveMetadata(meshtastic_Mes
     mp->rx_snr = lora.getSNR();
     mp->rx_rssi = lround(lora.getRSSI());
     mp->has_rx_rssi = true; // rx_rssi has explicit presence - a genuine reading must be marked present to survive encoding
-    LOG_DEBUG_RADIO("Corrected frequency offset: %f", lora.getFrequencyError());
+    LOG_DEBUG_RADIO("Corrected frequency offset: %d Hz", (int)lora.getFrequencyError());
 }
 
 /** We override to turn on transmitter power as needed.
@@ -408,7 +408,8 @@ template <typename T> bool SX128xInterface<T>::isChannelActive()
                                        .detPeak = 0,
                                        .detMin = 0,
                                        .exitMode = 0,
-                                       .timeout = 0,
+                                       .rxTimeout = 0,
+                                       .rxSymbols = 0,
                                        .irqFlags = RADIOLIB_IRQ_CAD_DEFAULT_FLAGS,
                                        .irqMask = RADIOLIB_IRQ_CAD_DEFAULT_MASK}};
     int16_t result = trySetStandby();

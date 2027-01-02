@@ -44,7 +44,7 @@ static void sx126xFraming(Module &mod)
 static void test_sx126x_setFrequency_sends_the_frf_word()
 {
     SX126X_RADIO(hal);
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setFrequency(915.0));
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setFrequency(RADIOLIB_UNIT_MEGA(915)));
     // frf = 915 MHz * 2^25 / 32 MHz = 0x39300000
     const auto *t = hal.first({RADIOLIB_SX126X_CMD_SET_RF_FREQUENCY});
     TEST_ASSERT_NOT_NULL(t);
@@ -57,7 +57,7 @@ static void test_sx126x_lora_modulation_setters_send_modulation_params()
 {
     SX126X_RADIO(hal);
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setSpreadingFactor(9));
-    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(250.0));
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setBandwidth(RADIOLIB_UNIT_KILO(250)));
     TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, radio.setCodingRate(5));
     TEST_ASSERT_EQUAL_UINT32(3, hal.count({RADIOLIB_SX126X_CMD_SET_MODULATION_PARAMS}));
 }

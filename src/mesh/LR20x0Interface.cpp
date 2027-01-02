@@ -168,20 +168,23 @@ template <typename T> bool LR20x0Interface<T>::init()
     // Allow extra time for TCXO to stabilize after power-on
     delay(10);
 
-    int res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+    // RadioLib 8.0 takes the TCXO Vref off begin()'s argument list: it is a member that begin() reads.
+    lora.tcxoVoltage = radioLibTcxoVoltage(tcxoVoltage);
+    int res = lora.begin(loraBeginConfig());
 
     // Retry if we get SPI command failed - some units need extra TCXO stabilization time
     if (res == RADIOLIB_ERR_SPI_CMD_FAILED) {
         LOG_WARN("LR20x0 init failed with %d (SPI_CMD_FAILED), retry after delay", res);
         delay(100);
-        res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+        res = lora.begin(loraBeginConfig());
     }
 
     // If init failed for any reason other than chip not found, retry without TCXO (XTAL mode)
     if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
         LOG_WARN("LR20x0 init failed with TCXO Vref %f V (err %d), retry without TCXO", tcxoVoltage, res);
         tcxoVoltage = 0;
-        res = lora.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+        lora.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
+        res = lora.begin(loraBeginConfig());
         if (res == RADIOLIB_ERR_NONE)
             LOG_INFO("LR20x0 init success without TCXO (XTAL mode)");
     }
@@ -303,7 +306,7 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
         standbySuccess = false;
 
     if (standbyErr == RADIOLIB_ERR_NONE) {
-        int err = lora.setFrequency(freq);
+        int err = lora.setFrequency(radioLibFreqHz(freq));
         if (err != RADIOLIB_ERR_NONE) {
             LOG_ERROR("LR20x0 setFrequency %.3f MHz %s%d", freq, radioLibErr, err);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
@@ -317,7 +320,7 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
             standbySuccess = false;
         }
 
-        err = lora.setBandwidth(bw);
+        err = lora.setBandwidth(radioLibBwHz(bw));
         if (err != RADIOLIB_ERR_NONE) {
             LOG_ERROR("LR20x0 setBandwidth(%.1f) %s%d", bw, radioLibErr, err);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
@@ -419,16 +422,18 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
         delay(10); // same TCXO settle window as init()
 
         rxArmedContinuous = false; // begin() resets the chip
-        int res = lora.begin(freq, bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+        lora.tcxoVoltage = radioLibTcxoVoltage(tcxoVoltage);
+        int res = lora.begin(loraBeginConfig(freq));
         if (res == RADIOLIB_ERR_SPI_CMD_FAILED) {
             LOG_WARN("LR20x0 band-hop begin SPI_CMD_FAILED, retrying");
             delay(100);
-            res = lora.begin(freq, bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+            res = lora.begin(loraBeginConfig(freq));
         }
         if (TCXO_OPTIONAL_ENABLED && res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
             LOG_WARN("LR20x0 band-hop begin TCXO failed (%s%d), retry without TCXO", radioLibErr, res);
             tcxoVoltage = 0;
-            res = lora.begin(freq, bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+            lora.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
+            res = lora.begin(loraBeginConfig(freq));
         }
         if (res != RADIOLIB_ERR_NONE) {
             LOG_ERROR("LR20x0 band-hop begin %s%d", radioLibErr, res);
@@ -803,7 +808,8 @@ template <typename T> bool LR20x0Interface<T>::isChannelActive()
                                        // pnr_delta, which scanChannel() takes from lora.fastCad below
                                        .detMin = RADIOLIB_LR2021_CAD_PARAM_DEFAULT,
                                        .exitMode = CAD_EXIT_MODE_RX,
-                                       .timeout = cadRxTimeoutUsec,
+                                       .rxTimeout = cadRxTimeoutUsec,
+                                       .rxSymbols = 0, // 0 leaves the sync timeout that begin() set
                                        // DS rev 2.2 6.8.3: only routes IRQs to a pin, so keep
                                        // preamble/header off it - they would fire the ISR mid-frame
                                        .irqFlags = RADIOLIB_IRQ_CAD_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_RX_DONE) |
@@ -866,7 +872,7 @@ template <typename T> bool LR20x0Interface<T>::resetAGC()
 
     // 4. Re-calibrate image rejection for actual operating frequency
     //    Calibrate(0x3F) defaults to 902-928 MHz which is wrong for other regions.
-    lora.calibrateImageRejection(getFreq() - 4.0f, getFreq() + 4.0f);
+    lora.calibrateImageRejection(radioLibFreqHz(getFreq() - 4.0f), radioLibFreqHz(getFreq() + 4.0f));
 
     // 5. Re-apply RX boosted gain mode
     lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
@@ -887,7 +893,7 @@ template <typename T> bool LR20x0Interface<T>::sleep()
     (void)trySetStandby(); // Stop any pending operations - the chip is being put to sleep, a failure must not crash
 
     // turn off TCXO if it was powered
-    lora.setTCXO(0);
+    lora.setTCXO(RadioLibTCXOVoltage_t::VoltageNone);
 
     // put chipset into sleep mode. Interrupts are not necessarily detached here - disable() and NodeDB's
     // config-reload park both reach this with the ISR still attached - so the lock above is what keeps

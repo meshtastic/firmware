@@ -27,14 +27,17 @@ bool STM32WLE5JCInterface::init()
 
     limitPower(STM32WLx_MAX_POWER);
 
-    int res = chip.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+    // RadioLib 8.0 takes the TCXO Vref off begin()'s argument list: it is a member that begin() reads.
+    chip.tcxoVoltage = radioLibTcxoVoltage(tcxoVoltage);
+    int res = chip.begin(loraBeginConfig());
 
 #if defined(TCXO_OPTIONAL)
     // If a TCXO was requested but isn't actually populated (e.g. non-T RAK3172), retry on XTAL
     if (res != RADIOLIB_ERR_NONE && res != RADIOLIB_ERR_CHIP_NOT_FOUND && tcxoVoltage > 0) {
         LOG_WARN("STM32WLx init failed with TCXO Vref %fV (err %d), retrying without TCXO", tcxoVoltage, res);
         setTCXOVoltage(0);
-        res = chip.begin(getFreq(), bw, sf, cr, syncWord, power, preambleLength, tcxoVoltage);
+        chip.tcxoVoltage = RadioLibTCXOVoltage_t::VoltageNone;
+        res = chip.begin(loraBeginConfig());
         if (res == RADIOLIB_ERR_NONE)
             LOG_INFO("STM32WLx init success without TCXO (XTAL mode)");
     }
@@ -53,7 +56,7 @@ bool STM32WLE5JCInterface::init()
     }
 
     if (res == RADIOLIB_ERR_NONE) {
-        applyTcxoStartupDelay(lora, tcxoVoltage);
+        applyTcxoStartupDelay(lora, radioLibTcxoVoltage(tcxoVoltage));
         startReceive(); // start receiving
     }
 

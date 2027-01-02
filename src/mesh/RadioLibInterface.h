@@ -5,6 +5,7 @@
 #include "concurrency/NotifiedWorkerThread.h"
 
 #include <RadioLib.h>
+#include <cmath>
 #include <sys/types.h>
 
 // ESP32 has special rules about ISR code
@@ -15,6 +16,46 @@
 #endif
 
 #define RADIOLIB_PIN_TYPE uint32_t
+
+// RadioLib 8.0 dropped floats from its public API: frequencies, bandwidths and deviations are unsigned
+// integers in Hz, and the TCXO reference voltage is an enum of the levels the chips support. Meshtastic
+// still carries frequency in MHz and bandwidth in kHz - that is what the region table and the protobuf
+// config hold - so the conversion lives here, once.
+
+/// MHz, as the region table and getFreq() carry it, to Hz.
+static inline uint32_t radioLibFreqHz(float mhz)
+{
+    return (uint32_t)lroundf(mhz * 1000000.0f);
+}
+
+/// kHz, as the modem presets carry it, to Hz.
+static inline uint32_t radioLibBwHz(float khz)
+{
+    return (uint32_t)lroundf(khz * 1000.0f);
+}
+
+/// A board's declared TCXO Vref in volts to the RadioLib level. 0 or less means no TCXO, i.e. XTAL only.
+/// A voltage between two levels takes the next one up, so the TCXO is never under-driven.
+static inline RadioLibTCXOVoltage_t radioLibTcxoVoltage(float volts)
+{
+    if (volts <= 0)
+        return RadioLibTCXOVoltage_t::VoltageNone;
+    if (volts <= 1.6f)
+        return RadioLibTCXOVoltage_t::Voltage1V6;
+    if (volts <= 1.7f)
+        return RadioLibTCXOVoltage_t::Voltage1V7;
+    if (volts <= 1.8f)
+        return RadioLibTCXOVoltage_t::Voltage1V8;
+    if (volts <= 2.2f)
+        return RadioLibTCXOVoltage_t::Voltage2V2;
+    if (volts <= 2.4f)
+        return RadioLibTCXOVoltage_t::Voltage2V4;
+    if (volts <= 2.7f)
+        return RadioLibTCXOVoltage_t::Voltage2V7;
+    if (volts <= 3.0f)
+        return RadioLibTCXOVoltage_t::Voltage3V0;
+    return RadioLibTCXOVoltage_t::Voltage3V3;
+}
 
 // Each received frame is read out of the radio by a FreeRTOS task woken by RX_DONE, rather than whenever the main loop next
 // runs the radio thread: the radio holds one frame, and the next one overwrites it. It needs FreeRTOS and a DIO1 interrupt;
@@ -64,7 +105,8 @@ class LockingArduinoHal : public ArduinoHal
     void spiBeginTransaction() override;
     void spiEndTransaction() override;
 #if RADIO_SPI_BULK
-    void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override;
+    // int16_t since RadioLib 8.0, which propagates SPI transfer failures up from the HAL
+    int16_t spiTransfer(uint8_t *out, size_t len, uint8_t *in) override;
 
 #endif
 };
@@ -121,7 +163,13 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     static void isrTxLevel0(), isrLevel0Common(PendingISR code);
 
     ModemType_t modemType = RADIOLIB_MODEM_LORA;
-    DataRate_t getDataRate() const { return {.lora = {.spreadingFactor = sf, .bandwidth = bw, .codingRate = cr}}; }
+    /// RadioLib 8.0 carries the bandwidth in Hz and added longInterleave. It stays false here, as it was before
+    /// the field existed: the LR11x0 and LR2021 do program long interleaving (setCodingRate(cr, cr != 7)), so
+    /// their airtime is still modelled the way 7.x modelled it, not corrected as part of this port.
+    DataRate_t getDataRate() const
+    {
+        return {.lora = {.spreadingFactor = sf, .bandwidth = radioLibBwHz(bw), .codingRate = cr, .longInterleave = false}};
+    }
     PacketConfig_t getPacketConfig() const
     {
         return {.lora = {.preambleLength = preambleLength,
@@ -670,13 +718,36 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     const char *radioLibErr = "RadioLib err=";
 
+    /// The LoRa config every driver's begin() takes since RadioLib 8.0, built from the modem config that
+    /// applyModemConfig() left on this interface. The TCXO Vref is NOT part of it: each driver reads that
+    /// from its own tcxoVoltage member, which the interface sets before calling begin().
+    /// @param freqMhz the carrier to program, for a caller mid-hop that has not saved it yet
+    ConfigLoRa_t loraBeginConfig(float freqMhz)
+    {
+        ConfigLoRa_t cfg;
+        cfg.frequency = radioLibFreqHz(freqMhz);
+        cfg.bandwidth = radioLibBwHz(bw);
+        cfg.spreadingFactor = sf;
+        cfg.codingRate = cr;
+        cfg.syncWord = syncWord;
+        // check_skip_packages hides ConfigLoRa_t from cppcheck, which then takes these two for addresses. The id is
+        // capitalised: the lowercase spelling in RadioInterface.cpp matches nothing.
+        // cppcheck-suppress AssignmentAddressToInteger
+        cfg.power = power;
+        // cppcheck-suppress AssignmentAddressToInteger
+        cfg.preambleLength = preambleLength;
+        return cfg;
+    }
+
+    ConfigLoRa_t loraBeginConfig() { return loraBeginConfig(getFreq()); }
+
     /// TCXO_STARTUP_DELAY_US, or Lora.DIO3_TCXO_DELAY_US on Portduino
     static uint32_t tcxoStartupDelayUs();
 
     /// Reprogram the TCXO start-up delay, which begin() resets to RadioLib's 5000 us. No-op without a TCXO Vref.
-    template <typename R> void applyTcxoStartupDelay(R &radio, float tcxoVoltage)
+    template <typename R> void applyTcxoStartupDelay(R &radio, RadioLibTCXOVoltage_t tcxoVoltage)
     {
-        if (tcxoVoltage <= 0)
+        if (tcxoVoltage == RadioLibTCXOVoltage_t::VoltageNone)
             return;
         const uint32_t delayUs = tcxoStartupDelayUs();
         const int16_t err = radio.setTCXO(tcxoVoltage, delayUs);
