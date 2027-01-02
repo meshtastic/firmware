@@ -139,6 +139,8 @@ template <typename T> bool SX128xInterface<T>::reinitChip(bool fromInit)
 
         res = lora.setCRC(2);
     }
+    if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX128x re-init failed %s%d", radioLibErr, res);
@@ -160,7 +162,7 @@ template <typename T> int16_t SX128xInterface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setCodingRate(cr, cr != 7); // use long interleaving except if CR is 4/7 which doesn't support it
+    err = programCodingRate(lora);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX128X setCodingRate(%u) %s%d", cr, radioLibErr, err);
         return err;
@@ -339,6 +341,15 @@ template <typename T> void SX128xInterface<T>::configHardwareForSend()
 #endif
 
     RadioLibInterface::configHardwareForSend();
+}
+
+template <typename T> int16_t SX128xInterface<T>::launchTransmit(size_t numbytes)
+{
+    const int16_t err = matchInterleavingTo(lora, numbytes);
+    // Debugging only: a refused switch shows in the next command's status byte, which RadioLib drops. Uncomment to log it.
+    // uint8_t irq[2];
+    // LOG_DEBUG("SX128x status before TX: %d", module.SPIreadStream(RADIOLIB_SX128X_CMD_GET_IRQ_STATUS, irq, sizeof(irq)));
+    return err != RADIOLIB_ERR_NONE ? err : RadioLibInterface::launchTransmit(numbytes);
 }
 
 // For power draw measurements, helpful to force radio to stay sleeping

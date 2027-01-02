@@ -1612,6 +1612,9 @@ int16_t RadioLibInterface::launchTransmit(size_t numbytes)
     if (res == RADIOLIB_ERR_NONE && module.spiConfig.checkStatusCb)
         res = module.spiConfig.checkStatusCb(&module);
 #endif
+    // This may be the chip refusing the coding rate set just before, which that call can't see
+    if (res != RADIOLIB_ERR_NONE)
+        longInterleavingOn = false;
     return res;
 }
 

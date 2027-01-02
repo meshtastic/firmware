@@ -222,20 +222,23 @@ template <typename T> bool LR20x0Interface<T>::init()
 
     if (res == RADIOLIB_ERR_NONE)
         res = lora.setCRC(2);
+    if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
 
 #ifdef LR2021_DIO_AS_RF_SWITCH
     bool dioAsRfSwitch = true;
 #elif defined(ARCH_PORTDUINO)
     bool dioAsRfSwitch = portduino_config.has_rfswitch_table;
-    if (dioAsRfSwitch)
-        buildRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table, RFSW_MODE_COUNT + 1, lr20x0_switch_dio_nums,
-                           lr20x0_switch_dio_consts, sizeof(lr20x0_switch_dio_nums) / sizeof(lr20x0_switch_dio_nums[0]),
-                           lr20x0_rfswitch_mode_map);
 #else
     bool dioAsRfSwitch = false;
 #endif
 
     if (dioAsRfSwitch) {
+#if defined(ARCH_PORTDUINO) && !defined(LR2021_DIO_AS_RF_SWITCH)
+        buildRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table, RFSW_MODE_COUNT + 1, lr20x0_switch_dio_nums,
+                           lr20x0_switch_dio_consts, sizeof(lr20x0_switch_dio_nums) / sizeof(lr20x0_switch_dio_nums[0]),
+                           lr20x0_rfswitch_mode_map);
+#endif
         lora.setRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table);
         LOG_DEBUG_RADIO("Set DIO RF switch");
     }
@@ -324,7 +327,7 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
             standbySuccess = false;
         }
 
-        err = lora.setCodingRate(cr, cr != 7);
+        err = programCodingRate(lora);
         if (err != RADIOLIB_ERR_NONE) {
             LOG_ERROR("LR20x0 setCodingRate(%u) %s%d", cr, radioLibErr, err);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
@@ -444,6 +447,13 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
         res = lora.setCRC(2);
         if (res != RADIOLIB_ERR_NONE) {
             LOG_ERROR("LR20x0 band-hop setCRC %s%d", radioLibErr, res);
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+            return false;
+        }
+
+        res = programCodingRate(lora);
+        if (res != RADIOLIB_ERR_NONE) {
+            LOG_ERROR("LR20x0 band-hop setCodingRate(%u) %s%d", cr, radioLibErr, res);
             RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
             return false;
         }
@@ -591,7 +601,8 @@ template <typename T> int16_t LR20x0Interface<T>::launchTransmit(size_t numbytes
         LOG_WARN("LR20x0 TX FIFO held %u bytes from an earlier TX, cleared", (unsigned)level);
     if (!levelRead || level)
         module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_CLEAR_TX_FIFO, NULL, 0, true, true); // private in RadioLib
-    return RadioLibInterface::launchTransmit(numbytes);
+    const int16_t err = matchInterleavingTo(lora, numbytes);
+    return err != RADIOLIB_ERR_NONE ? err : RadioLibInterface::launchTransmit(numbytes);
 }
 
 template <typename T> void LR20x0Interface<T>::discardUnreadRxFrame()

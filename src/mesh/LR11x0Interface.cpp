@@ -318,6 +318,8 @@ template <typename T> bool LR11x0Interface<T>::init()
         applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
         res = lora.setCRC(2);
     }
+    if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
 
     // FIXME: May want to set depending on a definition, currently all LR1110 variant files use the DC-DC regulator option
     if (res == RADIOLIB_ERR_NONE)
@@ -327,15 +329,16 @@ template <typename T> bool LR11x0Interface<T>::init()
     bool dioAsRfSwitch = true;
 #elif defined(ARCH_PORTDUINO)
     bool dioAsRfSwitch = portduino_config.has_rfswitch_table;
-    if (dioAsRfSwitch)
-        buildRfSwitchTable(rfswitch_dio_pins, rfswitch_table, RFSW_MODE_COUNT + 1, lr11x0_switch_dio_nums,
-                           lr11x0_switch_dio_consts, sizeof(lr11x0_switch_dio_nums) / sizeof(lr11x0_switch_dio_nums[0]),
-                           lr11x0_rfswitch_mode_map);
 #else
     bool dioAsRfSwitch = false;
 #endif
 
     if (dioAsRfSwitch) {
+#if defined(ARCH_PORTDUINO) && !defined(LR11X0_DIO_AS_RF_SWITCH)
+        buildRfSwitchTable(rfswitch_dio_pins, rfswitch_table, RFSW_MODE_COUNT + 1, lr11x0_switch_dio_nums,
+                           lr11x0_switch_dio_consts, sizeof(lr11x0_switch_dio_nums) / sizeof(lr11x0_switch_dio_nums[0]),
+                           lr11x0_rfswitch_mode_map);
+#endif
         lora.setRfSwitchTable(rfswitch_dio_pins, rfswitch_table);
         LOG_DEBUG_RADIO("Set DIO RF switch");
     }
@@ -390,7 +393,7 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
         return err;
     }
 
-    err = lora.setCodingRate(cr, cr != 7); // use long interleaving except if CR is 4/7 which doesn't support it
+    err = programCodingRate(lora);
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("LR11x0 setCodingRate(%u) %s%d", cr, radioLibErr, err);
         return err;
@@ -451,6 +454,8 @@ template <typename T> bool LR11x0Interface<T>::reinitChip()
         applyTcxoStartupDelay(lora, resolvedTcxoVoltage);
         res = lora.setCRC(2);
     }
+    if (res == RADIOLIB_ERR_NONE)
+        res = programCodingRate(lora);
     if (res == RADIOLIB_ERR_NONE)
         res = lora.setRegulatorDCDC();
 
@@ -585,6 +590,12 @@ template <typename T> void LR11x0Interface<T>::configHardwareForSend()
     rxArmedBeforeTxDone = false;
 #endif
     RadioLibInterface::configHardwareForSend();
+}
+
+template <typename T> int16_t LR11x0Interface<T>::launchTransmit(size_t numbytes)
+{
+    const int16_t err = matchInterleavingTo(lora, numbytes);
+    return err != RADIOLIB_ERR_NONE ? err : RadioLibInterface::launchTransmit(numbytes);
 }
 
 // For power draw measurements, helpful to force radio to stay sleeping

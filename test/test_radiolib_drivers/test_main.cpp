@@ -30,12 +30,15 @@
 // (f1af229, 7.8.0), the SX128x first-byte status (#1872, 7.8.0), and the DC-DC workaround's retune
 // and error path (#1864, #1880).
 //
+// long_interleaving_tests.h runs init(), reconfigure() and launchTransmit() of the interfaces that use long interleaving.
+//
 // Anything that decodes a chip reply (begin(), readData(), getRSSI(), updateFirmware()) needs replies
 // scripted per opcode; each family's header lists those under "Grows here".
 #include "TestUtil.h"
 #include <RadioLib.h>
 #include <unity.h>
 
+#include "long_interleaving_tests.h"
 #include "lr11x0_tests.h"
 #include "lr2021_tests.h"
 #include "lr20x0_interface_tests.h"
@@ -54,8 +57,9 @@ void setup()
     runSx127xTests();
     runSx128xTests();
     runLr11x0Tests();
-    runLr2021Tests();          // after the rest: its DC-DC tests abort under ASan on a RadioLib with the #1864 overrun
-    runLr20x0InterfaceTests(); // its setSpreadingFactor() runs that same DC-DC workaround
+    runLr2021Tests();           // after the rest: its DC-DC tests abort under ASan on a RadioLib with the #1864 overrun
+    runLr20x0InterfaceTests();  // its setSpreadingFactor() runs that same DC-DC workaround
+    runLongInterleavingTests(); // as does every LR2021 begin() here
     exit(UNITY_END());
 }
 
