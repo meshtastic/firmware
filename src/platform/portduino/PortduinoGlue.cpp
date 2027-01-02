@@ -1759,11 +1759,16 @@ bool applyConfig(YAML::Node yamlConfig)
         }
 
         if (yamlConfig["General"]) {
-            portduino_config.MaxNodes = (yamlConfig["General"]["MaxNodes"]).as<int>(200);
-            portduino_config.maxtophone = (yamlConfig["General"]["MaxMessageQueue"]).as<int>(100);
-            portduino_config.config_directory = hostConfigPath((yamlConfig["General"]["ConfigDirectory"]).as<std::string>(""));
-            portduino_config.available_directory =
-                hostConfigPath((yamlConfig["General"]["AvailableDirectory"]).as<std::string>("/etc/meshtasticd/available.d/"));
+            if (yamlConfig["General"]["MaxNodes"])
+                portduino_config.MaxNodes = (yamlConfig["General"]["MaxNodes"]).as<int>(200);
+            if (yamlConfig["General"]["MaxMessageQueue"])
+                portduino_config.maxtophone = (yamlConfig["General"]["MaxMessageQueue"]).as<int>(100);
+            if (yamlConfig["General"]["ConfigDirectory"])
+                portduino_config.config_directory =
+                    hostConfigPath((yamlConfig["General"]["ConfigDirectory"]).as<std::string>(""));
+            if (yamlConfig["General"]["AvailableDirectory"])
+                portduino_config.available_directory = hostConfigPath(
+                    (yamlConfig["General"]["AvailableDirectory"]).as<std::string>("/etc/meshtasticd/available.d/"));
             if ((yamlConfig["General"]["MACAddress"]).as<std::string>("") != "" &&
                 (yamlConfig["General"]["MACAddressSource"]).as<std::string>("") != "") {
                 // --check reports this as a finding against the file it came from, so
@@ -1773,22 +1778,33 @@ bool applyConfig(YAML::Node yamlConfig)
                     exit(EXIT_FAILURE);
                 }
             }
-            if (checkConfigPort) {
-                portduino_config.api_port = (yamlConfig["General"]["APIPort"]).as<int>(-1);
-                if (portduino_config.api_port > 1023 && portduino_config.api_port < 65536) {
+            if (checkConfigPort && yamlConfig["General"]["APIPort"]) {
+                int apiPort = (yamlConfig["General"]["APIPort"]).as<int>(-1);
+                if (apiPort > 1023 && apiPort < 65536) {
+                    portduino_config.api_port = apiPort;
                     TCPPort = (portduino_config.api_port);
+                } else {
+                    portduino_config.has_api_port_rejected = true;
+                    portduino_config.api_port_rejected = apiPort;
                 }
             }
-            portduino_config.mac_address = (yamlConfig["General"]["MACAddress"]).as<std::string>("");
-            if (portduino_config.mac_address != "") {
-                portduino_config.mac_address_explicit = true;
-            } else if ((yamlConfig["General"]["MACAddressSource"]).as<std::string>("") != "") {
-                portduino_config.mac_address_source = (yamlConfig["General"]["MACAddressSource"]).as<std::string>("");
-                std::ifstream infile("/sys/class/net/" + portduino_config.mac_address_source + "/address");
-                std::getline(infile, portduino_config.mac_address);
-            }
+            if (yamlConfig["General"]["MACAddress"] || yamlConfig["General"]["MACAddressSource"]) {
+                portduino_config.mac_address = (yamlConfig["General"]["MACAddress"]).as<std::string>("");
+                if (portduino_config.mac_address != "") {
+                    portduino_config.mac_address_explicit = true;
+                    portduino_config.mac_address_source = "";
+                } else if ((yamlConfig["General"]["MACAddressSource"]).as<std::string>("") != "") {
+                    portduino_config.mac_address_explicit = false;
+                    portduino_config.mac_address_source = (yamlConfig["General"]["MACAddressSource"]).as<std::string>("");
+                    std::ifstream infile("/sys/class/net/" + portduino_config.mac_address_source + "/address");
+                    std::getline(infile, portduino_config.mac_address);
+                } else {
+                    portduino_config.mac_address_explicit = false;
+                    portduino_config.mac_address_source = "";
+                }
 
-            std::erase(portduino_config.mac_address, ':');
+                std::erase(portduino_config.mac_address, ':');
+            }
         }
     } catch (YAML::Exception &e) {
         // The check report repeats this against the file it came from, so printing it

@@ -1,0 +1,6 @@
+# A General section without MaxNodes: the value from config.yaml is kept. Its APIPort is
+# out of range, so 4404 stays, and its MACAddressSource replaces the MACAddress.
+General:
+  MaxMessageQueue: 50
+  APIPort: 80
+  MACAddressSource: nosuchiface99
