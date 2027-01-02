@@ -123,6 +123,7 @@ bool SX126xInterface::init()
 // starts on the current preset's modulation, so the LoRa and GFSK paths share all of this setup.
 bool SX126xInterface::reinitChip()
 {
+    gfskSetupDone = false;
     // Clamp here, not just in programModemParams(): applyModemConfig() resets `power` to the raw
     // config value, and the recovery path reaches begin() without passing through the params clamp
     limitPower(SX126X_MAX_POWER);
@@ -264,6 +265,7 @@ bool SX126xInterface::reinitChip()
 
     if (res != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX126x re-init failed %s%d", radioLibErr, res);
+    gfskSetupDone = isFastModem() && res == RADIOLIB_ERR_NONE;
     return res == RADIOLIB_ERR_NONE;
 }
 
@@ -300,6 +302,8 @@ int16_t SX126xInterface::setGfskFrame()
 #if !MESHTASTIC_EXCLUDE_FAST_MODEM
 bool SX126xInterface::fastModemConfigLost()
 {
+    if (!gfskSetupDone) // a setup that failed part-way can have written the sync word already
+        return true;
     // Twice before it counts: one bad transfer must not reset a healthy radio
     for (int i = 0; i < 2; i++) {
         uint8_t sync[sizeof(FAST_SYNC_WORD)] = {}; // stays zero, so reads as lost, if the chip does not answer
@@ -671,11 +675,11 @@ int16_t SX126xInterface::startGfskRx()
 {
     // lora.startReceive() in its two halves. Staging sends RadioLib's own packet params, whose preamble detector is as
     // long as the whole preamble, so one bad bit there loses the frame. The datasheet (6.2.2.1) recommends 8 or 16 bits.
-    RadioModeConfig_t cfg = {};
-    cfg.receive.timeout = RADIOLIB_SX126X_RX_TIMEOUT_INF;
-    cfg.receive.irqFlags =
+    const RadioLibIrqFlags_t irqFlags =
         MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS | (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID); // what isActivelyReceiving() looks for
-    cfg.receive.irqMask = RADIOLIB_IRQ_RX_DEFAULT_MASK;
+    RadioModeConfig_t cfg = {
+        .receive = {
+            .timeout = RADIOLIB_SX126X_RX_TIMEOUT_INF, .irqFlags = irqFlags, .irqMask = RADIOLIB_IRQ_RX_DEFAULT_MASK, .len = 0}};
     int16_t err = lora.stageMode(RADIOLIB_RADIO_MODE_RX, &cfg);
     if (err != RADIOLIB_ERR_NONE)
         return err;
@@ -749,8 +753,13 @@ bool SX126xInterface::adoptReceiveArmedFromIsr()
 /** Is the channel currently active? */
 bool SX126xInterface::isChannelActive()
 {
-    if (isFastModem())
-        return isFastChannelActive();
+    if (isFastModem()) {
+        if (isFastChannelActive())
+            return true;
+        setTransmitEnable(false);
+        (void)trySetStandby(); // the send is set up from standby, as after a LoRa scan: listening left the chip in RX
+        return false;
+    }
 
     // check if we can detect a LoRa preamble on the current channel.
     // NOTE: symNum is the *encoded* SET_CAD_PARAMS value, not a raw count - RADIOLIB_SX126X_CAD_ON_4_SYMB

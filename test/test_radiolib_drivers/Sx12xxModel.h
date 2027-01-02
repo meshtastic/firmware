@@ -24,6 +24,9 @@ class Sx12xxModel
     {
         reset();
         rssiRaw = 240; // -120 dBm, a quiet channel
+        receiving = false;
+        commandsInRx = 0;
+        refuse = nullptr;
         hal.chip = [this](const uint8_t *out, size_t len, uint8_t *in) { transfer(out, len, in); };
     }
 
@@ -46,15 +49,31 @@ class Sx12xxModel
 
     uint8_t packetType = 0;
     uint8_t rssiRaw = 240; // -dBm * 2
+    bool receiving = false;
+    int commandsInRx = 0; // SetTx and modem settings sent while receiving, where the datasheets want standby first
+    std::function<bool(const uint8_t *out, size_t len)> refuse; // the commands the chip answers with refusedStatus
+    uint8_t refusedStatus = 0x08;                               // SX126x: command could not be processed
 
   private:
-    static constexpr uint8_t SET_PACKET_TYPE = 0x8A; // on both families
+    // The same on both families
+    static constexpr uint8_t SET_STANDBY = 0x80, SET_RX = 0x82, SET_TX = 0x83;
+    static constexpr uint8_t SET_PACKET_TYPE = 0x8A, SET_MODULATION_PARAMS = 0x8B, SET_PACKET_PARAMS = 0x8C;
 
     void transfer(const uint8_t *out, size_t len, uint8_t *in)
     {
         memset(in, 0x04, len); // success, as RecordingHal's default
         if (len < 2)
             return;
+        if (refuse && refuse(out, len)) {
+            memset(in, refusedStatus, len);
+            return;
+        }
+        if (receiving && (out[0] == SET_TX || out[0] == SET_MODULATION_PARAMS || out[0] == SET_PACKET_PARAMS))
+            commandsInRx++;
+        if (out[0] == SET_RX)
+            receiving = true;
+        else if (out[0] == SET_STANDBY || out[0] == SET_TX)
+            receiving = false;
         const uint16_t addr = len > 2 ? (out[1] << 8) | out[2] : 0;
         if (out[0] == SET_PACKET_TYPE) {
             packetType = out[1];

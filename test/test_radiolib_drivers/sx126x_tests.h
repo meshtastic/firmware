@@ -125,27 +125,6 @@ static TestSx1262Interface &sx1262Interface(RecordingHal &hal)
     return *iface;
 }
 
-// What the check reads back from the chip's sync word registers: ours, the datasheet's reset value, or a dead data line.
-static void test_sx126x_fastModemConfigLost_reads_the_sync_word_back()
-{
-    const struct {
-        std::vector<uint8_t> sync;
-        bool lost;
-    } cases[] = {{{0x2D, 0x4B, 0xD4, 0x93}, false},
-                 {{0x97, 0x23, 0x52, 0x25}, true},
-                 {{0x00, 0x00, 0x00, 0x00}, true},
-                 {{0xFF, 0xFF, 0xFF, 0xFF}, true}};
-    for (const auto &c : cases) {
-        RecordingHal &hal = freshHal();
-        auto &iface = sx1262Interface(hal);
-        std::vector<uint8_t> answer = {0x04, 0x04, 0x04, 0x04}; // opcode, address, status
-        answer.insert(answer.end(), c.sync.begin(), c.sync.end());
-        hal.reply({RADIOLIB_SX126X_CMD_READ_REGISTER, 0x06, 0xC0}, 0x04, answer);
-        TEST_ASSERT_EQUAL(c.lost, iface.fastModemConfigLost());
-        TEST_ASSERT_EQUAL_UINT32(c.lost ? 2 : 1, hal.transactions.size()); // a bad read is repeated before it counts
-    }
-}
-
 // SX126xInterface's own chip setup in src/mesh/SX126xInterface.cpp, run against a chip that remembers what it is told:
 // reconfigure() on each GFSK preset, and back to LoRa. A wrong value here is a radio that hears nobody.
 static Sx12xxModel &sx126xModel(RecordingHal &hal)
@@ -282,6 +261,78 @@ static void test_sx126x_interface_gfsk_send_check_finds_a_reset_chip()
     initRegion();
 }
 
+// What the check reads back from the chip's sync word registers: ours, the datasheet's reset value, or a dead data line.
+static void test_sx126x_fastModemConfigLost_reads_the_sync_word_back()
+{
+    const struct {
+        std::vector<uint8_t> sync;
+        bool lost;
+    } cases[] = {{{0x2D, 0x4B, 0xD4, 0x93}, false},
+                 {{0x97, 0x23, 0x52, 0x25}, true},
+                 {{0x00, 0x00, 0x00, 0x00}, true},
+                 {{0xFF, 0xFF, 0xFF, 0xFF}, true}};
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+    {
+        RecordingHal &hal = freshHal();
+        auto &iface = sx1262Interface(hal);
+        sx126xModel(hal);
+        sx126xUsePreset(iface, meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST); // without a finished setup it is always lost
+    }
+    for (const auto &c : cases) {
+        RecordingHal &hal = freshHal();
+        auto &iface = sx1262Interface(hal);
+        std::vector<uint8_t> answer = {0x04, 0x04, 0x04, 0x04}; // opcode, address, status
+        answer.insert(answer.end(), c.sync.begin(), c.sync.end());
+        hal.reply({RADIOLIB_SX126X_CMD_READ_REGISTER, 0x06, 0xC0}, 0x04, answer);
+        TEST_ASSERT_EQUAL(c.lost, iface.fastModemConfigLost());
+        TEST_ASSERT_EQUAL_UINT32(c.lost ? 2 : 1, hal.transactions.size()); // a bad read is repeated before it counts
+    }
+    config.lora = saved;
+    initRegion();
+}
+
+// The sync word goes in before the rest of the frame settings, so finding it does not show that they followed.
+static void test_sx126x_interface_half_done_gfsk_setup_counts_as_lost()
+{
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+    RecordingHal &hal = freshHal();
+    auto &iface = sx1262Interface(hal);
+    auto &chip = sx126xModel(hal);
+    sx126xUsePreset(iface, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
+    chip.refuse = [](const uint8_t *out, size_t len) { // the settings that turn whitening on
+        return out[0] == RADIOLIB_SX126X_CMD_SET_PACKET_PARAMS && len == 10 && out[9] == RADIOLIB_SX126X_GFSK_WHITENING_ON;
+    };
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST;
+    TEST_ASSERT_FALSE(iface.reconfigure());
+    TEST_ASSERT_TRUE(chip.read(RADIOLIB_SX126X_REG_SYNC_WORD_0, 4) == std::vector<uint8_t>({0x2D, 0x4B, 0xD4, 0x93}));
+    TEST_ASSERT_TRUE(iface.fastModemConfigLost());
+
+    chip.refuse = nullptr;
+    TEST_ASSERT_TRUE(iface.reconfigure());
+    TEST_ASSERT_FALSE(iface.fastModemConfigLost());
+    config.lora = saved;
+    initRegion();
+}
+
+// Carrier sense listens in RX, but a send has to be set up from standby.
+static void test_sx126x_interface_gfsk_sends_from_standby()
+{
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+    RecordingHal &hal = freshHal();
+    auto &iface = sx1262Interface(hal);
+    auto &chip = sx126xModel(hal);
+    sx126xUsePreset(iface, meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST);
+    TEST_ASSERT_TRUE(chip.receiving);
+    chip.commandsInRx = 0;
+    TEST_ASSERT_FALSE(iface.isChannelActive());
+    uint8_t payload[20] = {};
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.chipDriver().startTransmit(payload, sizeof(payload)));
+    TEST_ASSERT_EQUAL_INT(0, chip.commandsInRx);
+    iface.startReceive();
+    config.lora = saved;
+    initRegion();
+}
+
 // Grows here - each needs replies scripted per opcode, not just a status byte:
 //   begin(): version string check (SX126X_REG_VERSION_STRING)
 //   readData() / getPacketLength(): a chip-reported length longer than the caller's buffer
@@ -302,4 +353,6 @@ static void runSx126xTests()
     RUN_TEST(test_sx126x_interface_goes_from_lora_to_gfsk_and_back);
     RUN_TEST(test_sx126x_interface_gfsk_listens_with_a_16_bit_detector_after_a_send);
     RUN_TEST(test_sx126x_interface_gfsk_send_check_finds_a_reset_chip);
+    RUN_TEST(test_sx126x_interface_half_done_gfsk_setup_counts_as_lost);
+    RUN_TEST(test_sx126x_interface_gfsk_sends_from_standby);
 }

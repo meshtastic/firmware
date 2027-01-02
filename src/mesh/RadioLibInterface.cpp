@@ -764,7 +764,7 @@ bool RadioLibInterface::isFastChannelActive()
     }
     if (!isReceiving) {
         startReceive();
-        delayMicroseconds(100);
+        delayMicroseconds(250); // the first RSSI reading takes up to 197 us (SX1261/2 datasheet table 13-82, 58.6 kHz)
     }
     if (isActivelyReceiving())
         return true;
@@ -1433,9 +1433,12 @@ void RadioLibInterface::clearReadIrqs()
 {
     // Everything readData() would have cleared: a HEADER_VALID left latched times the next frame's stale-flag
     // window from this dead frame, so checkStaleRxFlags() re-arms over the next frame instead of behind it.
-    iface->clearIrq((1UL << RADIOLIB_IRQ_RX_DONE) | (1UL << RADIOLIB_IRQ_CRC_ERR) | (1UL << RADIOLIB_IRQ_HEADER_VALID) |
-                    (1UL << RADIOLIB_IRQ_HEADER_ERR) | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED) |
-                    (isFastModem() ? 1UL << RADIOLIB_IRQ_SYNC_WORD_VALID : 0));
+    RadioLibIrqFlags_t flags = (1UL << RADIOLIB_IRQ_RX_DONE) | (1UL << RADIOLIB_IRQ_CRC_ERR) |
+                               (1UL << RADIOLIB_IRQ_HEADER_VALID) | (1UL << RADIOLIB_IRQ_HEADER_ERR) |
+                               (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED);
+    if (isFastModem())
+        flags |= (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID);
+    iface->clearIrq(flags);
     discardUnreadRxFrame();
 }
 

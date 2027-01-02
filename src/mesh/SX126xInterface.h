@@ -183,6 +183,8 @@ class SX126xInterface : public RadioLibInterface
 
     /** Packet type currently programmed in the chip */
     RadioModulation activeModulation = MODULATION_LORA;
+    /** The last reinitChip() set up GFSK, all of it */
+    bool gfskSetupDone = false;
     /** programModemParams() for the GFSK preset in fastModem: reinitChip() on the GFSK path */
     int16_t programGfsk();
     /** beginChip() or beginChipFsk(), for the modulation of the current preset */
