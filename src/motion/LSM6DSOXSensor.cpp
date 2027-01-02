@@ -39,9 +39,16 @@ bool LSM6DSOXSensor::init()
 
 int32_t LSM6DSOXSensor::runOnce()
 {
+#ifdef BMM350_FUSION_ACCEL
+    // Only for a board whose compass maps these axes; others would mix up the sensors' orientations.
+    float x, y, z;                        // scaled for another range, but only the direction counts
+    if (sensor.readAcceleration(x, y, z)) // getEvent() would hide a failed transfer
+        publishCompassAccelSample(x, y, z);
+#endif
+
     if (config.display.wake_on_tap_or_motion && sensor.awake()) {
         wakeScreen();
-        return 500;
+        return providesHeading() ? MOTION_SENSOR_CHECK_INTERVAL_MS : 500; // the compass needs a fresh tilt while moving
     }
     return MOTION_SENSOR_CHECK_INTERVAL_MS;
 }
