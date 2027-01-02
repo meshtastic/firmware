@@ -102,6 +102,11 @@ class BaseTelemetryModule
     /// At init: true if this boot is the wake-up from a telemetry deep sleep and the schedule carried on
     static bool restoreScheduleAfterSleep(TelemetrySleepSlot slot, TelemetryScheduler &schedule);
 
+#ifdef ARCH_ESP32
+    /// A few readings in memory that survives deep sleep, but no other reset
+    template <typename T> static TelemetryStore<T> *openRetainedStore();
+#endif
+
     /**
      * Store a reading. A store that refuses it twice (filesystem full or failing) is replaced by RAM for the
      * rest of this boot, keeping what it could still read. A deep sleep loses what RAM holds; the next boot

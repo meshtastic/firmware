@@ -490,6 +490,29 @@ static void test_batch_takesUnpublishedOldestFirstWithTimeOrDelta()
     TEST_ASSERT_EQUAL_UINT16(3, encodeTelemetryBatch(store, TELEMETRY_PUBLISHED_MQTT, 10, buf, sizeof(buf), size, idx));
 }
 
+// A store over memory that survives deep sleep carries on with its readings and what each channel has had
+static void test_store_reopensOverRetainedMemory()
+{
+    alignas(TelemetryReading<meshtastic_AirQualityMetrics>) static uint8_t
+        memory[3 * sizeof(TelemetryReading<meshtastic_AirQualityMetrics>)];
+    auto *slots = reinterpret_cast<TelemetryReading<meshtastic_AirQualityMetrics> *>(memory);
+    TelemetryRing ring{0, 0};
+    for (uint32_t i = 1; i <= 4; i++) { // every push in a new "boot", one more than it holds
+        RamTelemetryStore<meshtastic_AirQualityMetrics> store(slots, 3, ring);
+        store.push(aq(i), i * 1000);
+        if (i == 3)
+            store.markNewestPublished(TELEMETRY_PUBLISHED_MQTT);
+    }
+    RamTelemetryStore<meshtastic_AirQualityMetrics> store(slots, 3, ring);
+    TelemetryReading<meshtastic_AirQualityMetrics> r;
+    TEST_ASSERT_EQUAL(3, store.size());
+    for (uint16_t i = 0; i < 3; i++) {
+        TEST_ASSERT_TRUE(store.at(i, r));
+        TEST_ASSERT_EQUAL((i + 2) * 1000, r.time);
+        TEST_ASSERT_EQUAL(i == 1 ? TELEMETRY_PUBLISHED_MQTT : 0, r.publishedMask);
+    }
+}
+
 // A reading the mesh fallback carried stays queued for the broker, but the fallback does not send it again
 static void test_batch_meshFallbackLeavesReadingForBroker()
 {
@@ -924,6 +947,7 @@ void setup()
     RUN_TEST(test_batch_firstTimedAfterUntimedKeepsDelta);
     RUN_TEST(test_dating_fillsMissingTimesFromGaps);
     RUN_TEST(test_batch_stopsAtUnreadableSlot);
+    RUN_TEST(test_store_reopensOverRetainedMemory);
     RUN_TEST(test_batch_meshFallbackLeavesReadingForBroker);
     RUN_TEST(test_batch_stopsAtSentReading);
     RUN_TEST(test_batch_shrinksToFit);

@@ -228,6 +228,14 @@ template <typename Derived, typename TMetrics> class ScheduledTelemetryModule : 
                 history.reset(persistent);
                 return;
             }
+#if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_MQTT && HAS_NETWORKING
+            // The direct uplink publishes at the start of a wake-up, before its read: that reading has to outlive the sleep
+            if (isPowerSavingSensor() && telemetryMqttUplinkConfigured()) {
+                history.reset(openRetainedStore<TMetrics>());
+                if (history)
+                    return;
+            }
+#endif
         }
 
         history.reset(new (std::nothrow) RamTelemetryStore<TMetrics>(self().historySlots()));

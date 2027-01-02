@@ -79,17 +79,23 @@ template <typename T> class TelemetryStore
     }
 };
 
-/// Heap ring, lost on reset. Already PSRAM-backed past 2 KB on ESP32 via
-/// heap_caps_malloc_extmem_enable() in main.cpp, so no filesystem is needed to get there.
+/// Where a ring starts and how full it is
+struct TelemetryRing {
+    uint16_t head; // index of the oldest entry
+    uint16_t count;
+};
+
+/// Ring in memory, lost on reset unless the caller provides memory that is not. On the heap it is already PSRAM-backed
+/// past 2 KB on ESP32 via heap_caps_malloc_extmem_enable() in main.cpp, so no filesystem is needed to get there.
 template <typename T> class RamTelemetryStore : public TelemetryStore<T>
 {
     TelemetryReading<T> *readings = nullptr;
     uint16_t slots = 0;
-    uint16_t head = 0; // index into readings[] of the oldest entry
-    uint16_t count = 0;
+    TelemetryRing ownRing{0, 0};
+    TelemetryRing &ring;
 
   public:
-    explicit RamTelemetryStore(uint16_t capacity) : slots(capacity)
+    explicit RamTelemetryStore(uint16_t capacity) : slots(capacity), ring(ownRing)
     {
         if (slots > 0)
             readings = new (std::nothrow) TelemetryReading<T>[slots];
@@ -97,7 +103,17 @@ template <typename T> class RamTelemetryStore : public TelemetryStore<T>
             slots = 0; // out of memory: store nothing rather than fault on every push
     }
 
-    ~RamTelemetryStore() override { delete[] readings; }
+    /// Over the caller's memory, carrying on with the readings it holds
+    RamTelemetryStore(TelemetryReading<T> *memory, uint16_t capacity, TelemetryRing &memoryRing)
+        : readings(memory), slots(capacity), ring(memoryRing)
+    {
+    }
+
+    ~RamTelemetryStore() override
+    {
+        if (&ring == &ownRing)
+            delete[] readings;
+    }
 
     RamTelemetryStore(const RamTelemetryStore &) = delete;
     RamTelemetryStore &operator=(const RamTelemetryStore &) = delete;
@@ -107,36 +123,37 @@ template <typename T> class RamTelemetryStore : public TelemetryStore<T>
         if (slots == 0)
             return false;
 
-        const uint16_t writeIdx = (head + count) % slots;
+        const uint16_t writeIdx = (ring.head + ring.count) % slots;
         readings[writeIdx].metrics = metrics;
         readings[writeIdx].time = time;
         readings[writeIdx].deltaSecs = deltaSecs;
         readings[writeIdx].publishedMask = 0;
+        readings[writeIdx].seq = 0;
 
-        if (count < slots)
-            count++;
+        if (ring.count < slots)
+            ring.count++;
         else
-            head = (head + 1) % slots; // the write above overwrote the old head
+            ring.head = (ring.head + 1) % slots; // the write above overwrote the old head
 
         return true;
     }
 
-    uint16_t size() const override { return count; }
+    uint16_t size() const override { return ring.count; }
     uint16_t capacity() const override { return slots; }
 
     bool at(uint16_t i, TelemetryReading<T> &out) override
     {
-        if (i >= count)
+        if (i >= ring.count)
             return false;
-        out = readings[(head + i) % slots];
+        out = readings[(ring.head + i) % slots];
         return true;
     }
 
     using TelemetryStore<T>::markPublished;
     void markPublished(uint16_t i, TelemetryPublishChannel ch) override
     {
-        if (i < count)
-            readings[(head + i) % slots].publishedMask |= ch;
+        if (i < ring.count)
+            readings[(ring.head + i) % slots].publishedMask |= ch;
     }
 };
 

@@ -5,6 +5,24 @@
 #include <esp_rtc_time.h>
 // RTC memory survives a timer deep sleep, and the RTC clock measures the time actually away
 RTC_DATA_ATTR static TelemetryScheduler::Retained retainedSchedules[TELEMETRY_SLEEP_SLOTS];
+
+// Readings kept across the sleep. Three is the least that keeps the mesh fallback quiet while the broker answers: the
+// one waiting for the next publish, the one just read and a spare. The readings take no room in the image; the ring is
+// zeroed by any reset that is not a wake-up
+static constexpr uint16_t RETAINED_READINGS = 3;
+#define RETAIN_READINGS(T)                                                                                                       \
+    alignas(TelemetryReading<T>) RTC_NOINIT_ATTR static uint8_t retained_##T[RETAINED_READINGS * sizeof(TelemetryReading<T>)];   \
+    RTC_DATA_ATTR static TelemetryRing ring_##T;                                                                                 \
+    template <> TelemetryStore<T> *BaseTelemetryModule::openRetainedStore<T>()                                                   \
+    {                                                                                                                            \
+        return new (std::nothrow)                                                                                                \
+            RamTelemetryStore<T>(reinterpret_cast<TelemetryReading<T> *>(retained_##T), RETAINED_READINGS, ring_##T);            \
+    }
+RETAIN_READINGS(meshtastic_EnvironmentMetrics)
+RETAIN_READINGS(meshtastic_AirQualityMetrics)
+RETAIN_READINGS(meshtastic_PowerMetrics)
+RETAIN_READINGS(meshtastic_HealthMetrics)
+#undef RETAIN_READINGS
 #elif defined(ARCH_NRF52)
 #include "FSCommon.h"
 #include "SPILock.h"
