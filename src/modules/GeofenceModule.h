@@ -7,9 +7,11 @@
 #include "Observer.h"
 #include "WaypointStore.h"
 #include "mesh/MeshTypes.h"
+#include "mesh/PositionPrecision.h"
 #include "mesh/generated/meshtastic/mesh.pb.h"
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <memory>
 
 struct GeofenceNotificationEvent {
@@ -37,6 +39,35 @@ class GeofenceModule : public Observable<const GeofenceNotificationEvent *>
     static bool inside(const meshtastic_Waypoint &wp, int32_t ptLat_i, int32_t ptLon_i);
 
     static bool hasGeofence(const meshtastic_Waypoint &wp);
+
+    // A waypoint shapes what WE share only when it is local-only, authored here, and carries a precision. A waypoint off
+    // the mesh must never be able to change what another node reports about itself.
+    static bool isPrivacyZone(const meshtastic_Waypoint &wp, NodeNum creator, NodeNum ourNode);
+
+    // Lowest precision among the privacy zones holding this point, or POSITION_PRIVACY_CLAMP_NONE when none do.
+    // haveFix == false fails closed: with no fix we cannot prove we are outside, so every zone counts.
+    static uint32_t resolvePrivacyPrecision(const std::deque<StoredWaypoint> &waypoints, NodeNum ourNode, int32_t ptLat_i,
+                                            int32_t ptLon_i, bool haveFix, uint32_t extraRadiusMeters);
+
+    // Re-resolves our own position against the privacy zones and publishes the clamp every send path reads.
+    void evaluateOurPosition(int32_t ptLat_i, int32_t ptLon_i, bool haveFix, uint32_t nowMs);
+
+    // A looser clamp waiting out the exit dwell: which one, and since when it was first called for.
+    struct PrivacyDwell {
+        bool pending = false;
+        uint32_t to = 0;
+        uint32_t sinceMs = 0;
+    };
+
+    // Tighter applies at once; each looser value waits out its own exit dwell, so leaving a zone inside a zone
+    // cannot have the outer exit ride the inner one's timer.
+    static uint32_t nextPrivacyClamp(uint32_t current, uint32_t matched, uint32_t nowMs, PrivacyDwell &dwell);
+
+    // Re-resolve the clamp from localPosition, for the paths that move us without a GPS fix or a phone position.
+    void reevaluateOurPosition();
+
+    // A dwell only ends on a later evaluation, so the periodic caller needs to know one is waiting.
+    bool privacyDwellPending() const { return privacyDwell.pending; }
 
     // Box-only geofences do not require a waypoint center because their corners are absolute.
     static bool shouldTrack(const meshtastic_Waypoint &wp, uint8_t notificationPreferences, uint32_t now);
@@ -68,6 +99,10 @@ class GeofenceModule : public Observable<const GeofenceNotificationEvent *>
     // Unallocated until the first crossing, so a node with no geofenced waypoints never pays for it.
     std::unique_ptr<CrossingState[], CFreeDeleter> crossingInside;
     size_t crossingCount = 0;
+
+    void applyPrivacyClamp(uint32_t precisionBits);
+
+    PrivacyDwell privacyDwell;
     CallbackObserver<GeofenceModule, const WaypointStore *> waypointStoreObserver =
         CallbackObserver<GeofenceModule, const WaypointStore *>(this, &GeofenceModule::onWaypointStoreChanged);
 };

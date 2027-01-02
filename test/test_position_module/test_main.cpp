@@ -279,7 +279,7 @@ static void test_allocAtakPli_speedIsCmPerSec()
     localPosition.ground_speed = 100; // km/h
     AtakPliProbe *probe = new AtakPliProbe();
 
-    meshtastic_MeshPacket *mp = probe->allocAtakPli();
+    meshtastic_MeshPacket *mp = probe->allocAtakPli(localPosition.latitude_i, localPosition.longitude_i);
     meshtastic_TAKPacketV2 tak = meshtastic_TAKPacketV2_init_zero;
     bool decoded = false;
     meshtastic_PortNum portnum = meshtastic_PortNum_UNKNOWN_APP;

@@ -4564,8 +4564,9 @@ void NodeDB::saveNodeDatabaseIfDirty()
 
 int NodeDB::onReboot(void *)
 {
-    // A graceful reboot has no other save point.
-    if (nodeDatabaseDirty && !isStorageLocked())
+    // A graceful reboot has no other save point. Save even when not dirty: updateFrom() refreshes last_heard
+    // on every packet without scheduling a write, so the file on disk can be far older than RAM.
+    if (!isStorageLocked())
         saveNodeDatabaseToDisk();
     return 0;
 }

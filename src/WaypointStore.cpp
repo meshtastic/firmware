@@ -11,14 +11,17 @@
 #include "concurrency/LockGuard.h"
 #include "gps/RTC.h"
 #include "meshUtils.h"
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <pb_decode.h>
 #include <pb_encode.h>
 
 namespace
 {
 
-constexpr uint8_t WAYPOINT_STORE_VERSION = 3;
+// 4: the two new Waypoint fields widened meshtastic_Waypoint_size, so StoredWaypointRecord's stride changed.
+constexpr uint8_t WAYPOINT_STORE_VERSION = 4;
 constexpr const char *WAYPOINT_STORE_FILENAME = "/Waypoints_default.wpts";
 
 #ifndef WAYPOINT_AUTOSAVE_INTERVAL_SEC
@@ -177,30 +180,53 @@ bool WaypointStore::setNotificationPreference(uint32_t id, WaypointNotificationP
     return false;
 }
 
-void WaypointStore::addStoredWaypoint(const StoredWaypoint &entry)
+// False when the store is full of privacy zones and this packet is not ours to make room with.
+bool WaypointStore::addStoredWaypoint(const StoredWaypoint &entry, bool locallyAuthored)
 {
     removeWaypointById(entry.waypoint.id);
 
+    while (waypoints.size() >= WAYPOINT_HISTORY_LIMIT) {
+        // Mesh traffic must not evict a privacy zone: ten remote waypoints would otherwise lift one without knowing
+        // anything about it. Our own edits take a zone's slot only once every slot holds one.
+        auto victim =
+            std::find_if(waypoints.rbegin(), waypoints.rend(), [](const StoredWaypoint &e) { return !e.waypoint.local_only; });
+        if (victim == waypoints.rend()) {
+            if (!locallyAuthored)
+                return false;
+            victim = waypoints.rbegin();
+        }
+        waypoints.erase(std::next(victim).base());
+    }
+
     waypoints.push_front(entry);
-    while (waypoints.size() > WAYPOINT_HISTORY_LIMIT)
-        waypoints.pop_back();
+    return true;
 }
 
-bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool locallyAuthored, StoredWaypoint *stored)
+WaypointIngest WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool locallyAuthored, StoredWaypoint *stored)
 {
     StoredWaypoint entry;
     if (!decodeWaypointPayload(packet.decoded.payload.bytes, packet.decoded.payload.size, entry.waypoint))
-        return false;
+        return WaypointIngest::Malformed;
 
     const StoredWaypoint *existing = findWaypoint(entry.waypoint.id);
+    // A local-only waypoint is ours alone (remote packets can never set the flag, see below). A packet off the mesh with
+    // its id, an edit or a deletion, must not touch it: that would let anyone who knows the id lift a privacy zone.
+    if (!locallyAuthored && existing && existing->waypoint.local_only) {
+        LOG_WARN("Ignore waypoint 0x%08x from 0x%08x: it matches a local-only waypoint", entry.waypoint.id, getFrom(&packet));
+        return WaypointIngest::Ignored;
+    }
     entry.notificationPreferences = mergeNotificationPreferences(
         locallyAuthored, existing != nullptr, existing ? existing->notificationPreferences : 0, entry.waypoint);
     clearWireNotificationPreferences(entry.waypoint);
     entry.receivedTime = packet.rx_time ? packet.rx_time : getTime();
     entry.creatorNodeNum = getFrom(&packet);
-
-    if (stored)
-        *stored = entry;
+    if (!locallyAuthored) {
+        // Local-only is a claim about where a waypoint came from, so only we can make it about our own. Dropping the
+        // precision with it keeps a remote waypoint from shaping what we share.
+        entry.waypoint.local_only = false;
+        entry.waypoint.has_inside_position_precision = false;
+        entry.waypoint.inside_position_precision = 0;
+    }
 
     // rx_time holds uptime, not an epoch, when has_rx_time is false; pass 0 so isExpired() resolves
     // the clock itself rather than comparing an expiry against seconds since boot.
@@ -211,22 +237,28 @@ bool WaypointStore::addFromPacket(const meshtastic_MeshPacket &packet, bool loca
             if (storedEntry.waypoint.id != entry.waypoint.id)
                 continue;
             if (storedEntry.waypoint.locked_to != 0 && storedEntry.waypoint.locked_to != entry.creatorNodeNum)
-                return true; // Packet handled, but the deletion is not honored
+                return WaypointIngest::Ignored; // Packet handled, but the deletion is not honored
             break;
         }
 
+        if (stored)
+            *stored = entry;
         removeWaypoint(entry.waypoint.id);
-        return true;
+        return WaypointIngest::Applied;
     }
 
-    addStoredWaypoint(entry);
+    if (!addStoredWaypoint(entry, locallyAuthored))
+        return WaypointIngest::Ignored;
+
+    if (stored)
+        *stored = entry;
 
 #if ENABLE_WAYPOINT_PERSISTENCE
     markWaypointStoreUnsaved();
 #endif
     notifyChanged();
 
-    return true;
+    return WaypointIngest::Applied;
 }
 
 bool WaypointStore::purgeExpired(uint32_t now)
@@ -341,6 +373,10 @@ void WaypointStore::loadFromFlash()
     g_waypointStoreHasUnsavedChanges = false;
     g_lastWaypointAutoSaveMs = Time::getMillis();
 #endif
+
+    // Observers are built before the store is loaded, so without this a privacy zone restored from flash would not
+    // reach GeofenceModule until the next waypoint change.
+    notifyChanged();
 }
 
 void WaypointStore::clearAllWaypoints()
