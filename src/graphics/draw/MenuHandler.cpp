@@ -2499,13 +2499,18 @@ static bool hasVibrationMotor()
 
 void menuHandler::notificationsMenu()
 {
-    enum optionsNumbers { Back, Sounds, Vibration, enumEnd };
+    enum optionsNumbers { Back, Sounds, Volume, Vibration, enumEnd };
     static const char *optionsArray[enumEnd] = {"Back"};
     static int optionsEnumArray[enumEnd] = {Back};
     int options = 1;
 
     optionsArray[options] = "Sounds";
     optionsEnumArray[options++] = Sounds;
+
+#ifdef AUDIO_SET_VOLUME
+    optionsArray[options] = "Volume";
+    optionsEnumArray[options++] = Volume;
+#endif
 
     if (hasVibrationMotor()) {
         optionsArray[options] = "Vibration";
@@ -2521,6 +2526,11 @@ void menuHandler::notificationsMenu()
         if (selected == Sounds) {
             menuQueue = BuzzerModeMenuPicker;
             screen->runNow();
+#ifdef AUDIO_SET_VOLUME
+        } else if (selected == Volume) {
+            menuQueue = VolumeMenu;
+            screen->runNow();
+#endif
         } else if (selected == Vibration) {
             menuQueue = VibrationMenu;
             screen->runNow();
@@ -2531,6 +2541,35 @@ void menuHandler::notificationsMenu()
     };
     screen->showOverlayBanner(bannerOptions);
 }
+
+#ifdef AUDIO_SET_VOLUME
+// A variant with an adjustable codec defines AUDIO_GET_VOLUME() and AUDIO_SET_VOLUME(v), 0-100, and persists the value.
+void menuHandler::volumeMenu()
+{
+    static const char *optionsArray[] = {"Back", "Low", "Medium", "High", "Max"};
+    static constexpr int levels[] = {0, 55, 71, 87, 100};
+    constexpr int count = sizeof(levels) / sizeof(levels[0]);
+
+    int current = 1;
+    while (current + 1 < count && AUDIO_GET_VOLUME() >= levels[current + 1])
+        current++;
+
+    BannerOverlayOptions bannerOptions;
+    bannerOptions.message = "Volume";
+    bannerOptions.optionsArrayPtr = optionsArray;
+    bannerOptions.optionsCount = count;
+    bannerOptions.bannerCallback = [](int selected) -> void {
+        if (selected <= 0 || selected >= count) {
+            menuQueue = NotificationsMenu;
+            screen->runNow();
+        } else if (!AUDIO_SET_VOLUME(levels[selected])) {
+            LOG_WARN("Volume not set or not saved");
+        }
+    };
+    bannerOptions.InitialSelected = current;
+    screen->showOverlayBanner(bannerOptions);
+}
+#endif
 
 void menuHandler::vibrationMenu()
 {
@@ -3668,6 +3707,11 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case VibrationMenu:
         vibrationMenu();
         break;
+#ifdef AUDIO_SET_VOLUME
+    case VolumeMenu:
+        volumeMenu();
+        break;
+#endif
     case MuiPicker:
         switchToMUIMenu();
         break;

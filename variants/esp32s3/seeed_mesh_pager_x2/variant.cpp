@@ -18,8 +18,10 @@ void x2RequestChargeMode();
 static void x2PowerOff();
 #endif
 
-// PowerButton.cpp; kept apart because firmware headers and AudioBoard.h both define GpioPin.
+// PowerButton.cpp and VolumeStore.cpp; kept apart because firmware headers and AudioBoard.h both define GpioPin.
 void startPowerButtonMonitor();
+bool x2LoadVolume(int &volume);
+bool x2SaveVolume(int volume);
 
 namespace
 {
@@ -142,13 +144,16 @@ bool writeExpanderPin(uint8_t pin, bool level)
 }
 
 constexpr uint32_t AUDIO_AMP_GRACE_MS = 2000;   // keeps the amp warm between back-to-back tones
-constexpr uint32_t AUDIO_AMP_POWER_UP_MS = 600; // amp rail + NS4150B start-up from a cold amp
+constexpr uint32_t AUDIO_AMP_POWER_UP_MS = 600; // silence streamed after the amp rail comes up, NS4150B start-up from cold
 constexpr uint32_t CODEC_IDLE_MS = 30000;       // awake idle time before the ES8311 powers down
 constexpr uint32_t CODEC_BOOT_SETTLE_MS = 2000; // the first frames after a codec init are swallowed
 constexpr uint32_t CODEC_WAKE_SETTLE_MS = 500;
 constexpr uint32_t AUDIO_POWER_POLL_MS = 100;
+constexpr uint32_t AUDIO_AMP_PENDING_MS = 100; // longest wait for a caller that never takes the lead-in
 
 bool audioAmpOn = false;
+uint32_t audioAmpOnBy = 0; // amp waits for the I2S clocks (x2TakeCodecLeadInMs()), at most until this deadline
+int audioVolume = X2_VOLUME_DEFAULT;
 bool audioPlaying = false;
 bool audioPlayedOnce = false;
 bool codecActive = false;
@@ -193,6 +198,27 @@ void es7243ePowerDown()
     }
 }
 
+// ES8311 DAC_VOLUME (reg 0x32) is already in dB: 0.5 dB/step, 0xBF = 0 dB. The driver's setVolume() puts a log curve on top
+// of that, so write the register directly. Slider: 0 = mute, 1..100 = -62..+12 dB in 0.75 dB steps (the RTTTL square wave is
+// -12 dBFS at AUDIO_OUTPUT_GAIN 1.0, so +12 dB is full scale).
+bool codecWriteVolume(int volume)
+{
+    const uint8_t reg = x2VolumeToDacReg(volume);
+    Wire1.beginTransmission(ES8311_I2C_ADDR);
+    Wire1.write(0x32);
+    Wire1.write(reg);
+    return Wire1.endTransmission() == 0;
+}
+
+bool audioAmpSwitchOn()
+{
+    audioAmpOnBy = 0;
+    audioAmpOn = writeExpanderPin(EXP_PIN_PA_PWR_EN, true);
+    if (!audioAmpOn)
+        LOG_WARN("Speaker amp enable failed");
+    return audioAmpOn;
+}
+
 void audioAmpForceOff()
 {
     audioAmpOffAt = 0;
@@ -228,7 +254,7 @@ void codecResume()
         LOG_WARN("ES8311 re-init failed");
         return;
     }
-    board.setVolume(75);
+    codecWriteVolume(audioVolume);
     codecSuspended = false;
     codecLeadInMs = CODEC_WAKE_SETTLE_MS;
 }
@@ -245,11 +271,13 @@ class AudioPowerThread : public concurrency::OSThread
   protected:
     int32_t runOnce() override
     {
+        if (audioAmpOnBy && Throttle::deadlinePassed(audioAmpOnBy))
+            audioAmpSwitchOn();
         if (audioAmpOffAt && Throttle::deadlinePassed(audioAmpOffAt))
             audioAmpForceOff();
         if (codecIdleAt && Throttle::deadlinePassed(codecIdleAt))
             codecPowerDown();
-        return (audioAmpOffAt || codecIdleAt) ? AUDIO_POWER_POLL_MS : INT32_MAX;
+        return (audioAmpOnBy || audioAmpOffAt || codecIdleAt) ? AUDIO_POWER_POLL_MS : INT32_MAX;
     }
 
   private:
@@ -339,6 +367,7 @@ void x2SetPlaybackPower(bool on)
 
     audioPlaying = on;
     if (!on) {
+        audioAmpOnBy = 0;
         audioAmpOffAt = Time::timerEndsAtMillis(AUDIO_AMP_GRACE_MS);
         codecIdleAt = Time::timerEndsAtMillis(CODEC_IDLE_MS);
         if (audioPowerThread)
@@ -349,21 +378,36 @@ void x2SetPlaybackPower(bool on)
     audioPlayedOnce = true;
     audioAmpOffAt = 0;
     codecIdleAt = 0;
-    codecResume(); // codec before the amp, so the amp never amplifies the init transients
-    if (!audioAmpOn) {
-        audioAmpOn = writeExpanderPin(EXP_PIN_PA_PWR_EN, true);
-        if (audioAmpOn) {
-            // Streamed as silence by AudioThread, so the codec is clocked while the amp comes up.
-            if (codecLeadInMs < AUDIO_AMP_POWER_UP_MS)
-                codecLeadInMs = AUDIO_AMP_POWER_UP_MS;
-        } else {
-            LOG_WARN("Speaker amp enable failed");
-        }
+    codecResume();
+    // The amp must not come up before the I2S clocks: the codec starts its DAC when they appear, which pops through the amp.
+    // A caller whose I2S already runs only repeats this call, so don't wait for its lead-in forever.
+    if (!audioAmpOn && !audioAmpOnBy) {
+        audioAmpOnBy = Time::timerEndsAtMillis(AUDIO_AMP_PENDING_MS);
+        if (audioPowerThread)
+            audioPowerThread->setIntervalFromNow(AUDIO_AMP_PENDING_MS);
     }
 }
 
+int x2GetVolume()
+{
+    return audioVolume;
+}
+
+// Volume 0-100, applied now and persisted. A suspended codec picks it up in codecResume().
+bool x2SetVolume(int volume)
+{
+    volume = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
+    audioVolume = volume;
+    const bool applied = !codecActive || codecSuspended || codecWriteVolume(volume);
+    return x2SaveVolume(volume) && applied;
+}
+
+// Called by AudioThread once I2S is running, before any sample is played.
 uint32_t x2TakeCodecLeadInMs()
 {
+    // Streamed as silence by AudioThread, so the codec stays clocked while the amp comes up.
+    if (audioAmpOnBy && audioAmpSwitchOn() && codecLeadInMs < AUDIO_AMP_POWER_UP_MS)
+        codecLeadInMs = AUDIO_AMP_POWER_UP_MS;
     const uint32_t ms = codecLeadInMs;
     codecLeadInMs = 0;
     return ms;
@@ -553,7 +597,8 @@ void lateInitVariant()
     pinsAudioBoardES8311.addI2S(PinFunction::CODEC, DAC_I2S_MCLK, DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_DIN);
 
     codecActive = board.begin(codecConfig());
-    board.setVolume(75);
+    x2LoadVolume(audioVolume);
+    codecWriteVolume(audioVolume);
     codecLeadInMs = CODEC_BOOT_SETTLE_MS;
     codecIdleAt = Time::timerEndsAtMillis(CODEC_IDLE_MS);
     es7243ePowerDown();

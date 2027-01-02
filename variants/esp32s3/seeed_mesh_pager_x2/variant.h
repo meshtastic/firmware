@@ -32,6 +32,15 @@ constexpr uint8_t EXP_PIN_GNSS_RST = 23;
 } // namespace meshpager_x2
 bool readKeypadState(uint8_t &pressedKeys);
 void x2AudioAmpSet(bool on);
+int x2GetVolume();
+bool x2SetVolume(int volume); // 0-100 (about 0.75 dB/step), applied immediately and persisted to /prefs
+constexpr int X2_VOLUME_DEFAULT = 87;
+// ES8311 DAC_VOLUME for a 0-100 volume: 0.5 dB/step, 191 = 0 dB. 100 is +12 dB, full scale for the RTTTL square wave.
+constexpr uint8_t x2VolumeToDacReg(int volume)
+{
+    return volume <= 0 ? 0 : 215 - (3 * (100 - volume)) / 2;
+}
+static_assert(x2VolumeToDacReg(X2_VOLUME_DEFAULT) == 196, "the colour UI scales its tones to this level");
 uint32_t x2TakeCodecLeadInMs();
 
 void x2SetPlaybackPower(bool on);
@@ -192,9 +201,15 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define HAS_ES7243E
 #define ES7243E_I2C_ADDR 0x14 // A BMM350 strapped to 0x14 would answer here too, see es7243ePowerDown()
 
-// NS4150B amp rail on the expander: powered per playback with a short off-grace; the codec idles down when unused.
+// The codec volume carries the loudness range (see codecWriteVolume), so the software gain stays at unity.
+#define AUDIO_OUTPUT_GAIN 1.0f
+
+// NS4150B amp rail on the expander: powered per playback once the I2S clocks run, with a short off-grace; the codec idles down
+// when unused.
 #define AUDIO_AMP_ENABLE(on) x2AudioAmpSet(on)
 #define AUDIO_TAKE_LEAD_IN_MS() x2TakeCodecLeadInMs()
+#define AUDIO_GET_VOLUME() x2GetVolume()
+#define AUDIO_SET_VOLUME(volume) x2SetVolume(volume)
 
 // Sensors
 #define HAS_BMM350  // Magnetometer on I2C
