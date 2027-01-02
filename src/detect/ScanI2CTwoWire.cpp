@@ -491,6 +491,15 @@ void ScanI2CTwoWire::scanPort(I2CPort port, uint8_t *address, uint8_t asize)
                 type = BBQ10KB;
                 logFoundDevice("BB Q10", (uint8_t)addr.address);
                 break;
+#ifdef HAS_KEIMESH_KEYPAD
+            case KEIMESH_KB_ADDR:
+                // ID register 0x00 reads 'K'
+                if (getRegisterValue(ScanI2CTwoWire::RegisterLocation(addr, 0x00), 1) == 0x4B) {
+                    type = KEIMESHKB;
+                    logFoundDevice("KeiMesh KB", (uint8_t)addr.address);
+                }
+                break;
+#endif
                 SCAN_SIMPLE_CASE(TSTC8_KB_V1_ADDR, STC8HKB, "STC8H KB", (uint8_t)addr.address);
                 SCAN_SIMPLE_CASE(TSTC8_KB_V2_ADDR, STC8HKB, "STC8H KB", (uint8_t)addr.address);
                 SCAN_SIMPLE_CASE(ST7567_ADDRESS, SCREEN_ST7567, "ST7567", (uint8_t)addr.address);
