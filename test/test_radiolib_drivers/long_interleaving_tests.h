@@ -197,6 +197,42 @@ static void test_a_refused_switch_is_tried_again_for_the_next_long_frame()
     TEST_ASSERT_EQUAL_UINT8(CR_4_5, lastCodingRate(kLr1121, hal));
 }
 
+// The same on the way back: the frame after the dropped one must ask for long interleaving again, not go out without it.
+static void test_a_refused_switch_back_is_tried_again_for_the_next_frame()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = startedInterface<LR1121Interface>(kLr1121, hal, 5);
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.launchTransmit(255));
+    static bool refuse;
+    refuse = true;
+    hal.rejectUnless(
+        kLr1121.setModulation, [](const std::vector<uint8_t> &) { return !refuse; }, RADIOLIB_LRXXXX_STAT_1_CMD_PERR);
+    TEST_ASSERT_NOT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.launchTransmit(16));
+    refuse = false;
+    hal.transactions.clear();
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.launchTransmit(16));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, hal.count(kLr1121.setModulation), "sent without switching");
+    TEST_ASSERT_EQUAL_UINT8(CR_4_5_LONG, lastCodingRate(kLr1121, hal));
+}
+
+// An error from the setter itself leaves the chip's state unknown. Here the chip says it is not in LoRa mode.
+static void test_an_error_from_the_switch_makes_the_next_frame_set_it()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = startedInterface<LR1121Interface>(kLr1121, hal, 5);
+    const auto packetType = [&hal](uint8_t type) {
+        hal.replies.clear();
+        hal.reply(op16(RADIOLIB_LR11X0_CMD_GET_PACKET_TYPE), 0x04, {0x04, type}, 1);
+    };
+    packetType(RADIOLIB_LR11X0_PACKET_TYPE_GFSK);
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_WRONG_MODEM, iface.launchTransmit(255));
+    packetType(RADIOLIB_LR11X0_PACKET_TYPE_LORA);
+    hal.transactions.clear();
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.launchTransmit(16));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, hal.count(kLr1121.setModulation), "trusted the state from before the error");
+    TEST_ASSERT_EQUAL_UINT8(CR_4_5_LONG, lastCodingRate(kLr1121, hal));
+}
+
 static void runLongInterleavingTests()
 {
     RUN_TEST(test_long_interleaving_is_on_after_init);
@@ -204,4 +240,6 @@ static void runLongInterleavingTests()
     RUN_TEST(test_long_interleaving_survives_an_lr2021_band_hop);
     RUN_TEST(test_frames_over_253_bytes_go_without_long_interleaving);
     RUN_TEST(test_a_refused_switch_is_tried_again_for_the_next_long_frame);
+    RUN_TEST(test_a_refused_switch_back_is_tried_again_for_the_next_frame);
+    RUN_TEST(test_an_error_from_the_switch_makes_the_next_frame_set_it);
 }
