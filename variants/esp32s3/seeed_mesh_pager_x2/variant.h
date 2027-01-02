@@ -63,6 +63,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define BUTTON_PIN 9 // Power/wake button (GPIO 9), active high
 #define BUTTON_ACTIVE_LOW false
 #define BUTTON_ACTIVE_PULLUP false
+#define BUTTON_WAKE_ACTIVE_HIGH
 // The default ANY_LOW wakes instantly on the idle-low button, so shutdown turns into a reboot.
 #define ESP32S3_WAKE_TYPE ESP_EXT1_WAKEUP_ANY_HIGH
 
