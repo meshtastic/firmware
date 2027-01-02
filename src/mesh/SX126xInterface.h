@@ -204,6 +204,8 @@ class SX126xInterface : public RadioLibInterface
 
     /** The RX command startReceive() sends once the chip is in standby. Always a continuous RX */
     int16_t startRxCommand();
+    /** The same in GFSK, with a 16-bit preamble detector, which RadioLib cannot be asked for */
+    int16_t startGfskRx();
 
 #ifdef MESHTASTIC_RX_READOUT_TASK
     bool rearmReceiveFromIsr() override;

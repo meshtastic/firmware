@@ -109,6 +109,8 @@ class TestSx1262Interface : public SX1262Interface
     }
     using SX1262Interface::fastModemConfigLost;
     using SX1262Interface::isChannelActive;
+    using SX1262Interface::startReceive;
+    SX126x &chipDriver() { return SX126xInterface::lora; }
 };
 
 // Never destroyed, for the reasons given at lr20x0Interface().
@@ -170,8 +172,8 @@ static void assertSx126xGfskFrame(const RecordingHal &hal, Sx12xxModel &chip)
 {
     TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX126X_PACKET_TYPE_GFSK, chip.packetType);
     TEST_ASSERT_TRUE(chip.read(RADIOLIB_SX126X_REG_SYNC_WORD_0, 4) == std::vector<uint8_t>({0x2D, 0x4B, 0xD4, 0x93}));
-    // 32-bit preamble and detector, 32-bit sync word, no address filter, variable length up to 255, CRC, whitening
-    assertLastSent(hal, {RADIOLIB_SX126X_CMD_SET_PACKET_PARAMS, 0x00, 32, RADIOLIB_SX126X_GFSK_PREAMBLE_DETECT_32, 32, 0x00,
+    // 32-bit preamble, 16-bit detector, 32-bit sync word, no address filter, variable length up to 255, CRC, whitening
+    assertLastSent(hal, {RADIOLIB_SX126X_CMD_SET_PACKET_PARAMS, 0x00, 32, RADIOLIB_SX126X_GFSK_PREAMBLE_DETECT_16, 32, 0x00,
                          RADIOLIB_SX126X_GFSK_PACKET_VARIABLE, 0xFF, RADIOLIB_SX126X_GFSK_CRC_2_BYTE_INV,
                          RADIOLIB_SX126X_GFSK_WHITENING_ON});
     TEST_ASSERT_EQUAL_HEX8(0x38, chip.read(RADIOLIB_SX126X_REG_OCP_CONFIGURATION, 1)[0]); // 140 mA; beginFSK() sets 60
@@ -227,6 +229,34 @@ static void test_sx126x_interface_goes_from_lora_to_gfsk_and_back()
     initRegion();
 }
 
+// RadioLib puts its own 32-bit detector back at every TX and RX staging, so what counts is the setting each time RX starts.
+static void test_sx126x_interface_gfsk_listens_with_a_16_bit_detector_after_a_send()
+{
+    const meshtastic_Config_LoRaConfig saved = config.lora;
+    RecordingHal &hal = freshHal();
+    auto &iface = sx1262Interface(hal);
+    auto &chip = sx126xModel(hal);
+    sx126xUsePreset(iface, meshtastic_Config_LoRaConfig_ModemPreset_GFSK_FAST);
+    uint8_t payload[20] = {};
+    TEST_ASSERT_EQUAL_INT16(RADIOLIB_ERR_NONE, iface.chipDriver().startTransmit(payload, sizeof(payload)));
+    iface.startReceive();
+    assertSx126xGfskFrame(hal, chip);
+
+    uint8_t detector = 0;
+    int rxStarts = 0;
+    for (const auto &t : hal.transactions) {
+        if (t[0] == RADIOLIB_SX126X_CMD_SET_PACKET_PARAMS)
+            detector = t[3];
+        if (t[0] == RADIOLIB_SX126X_CMD_SET_RX) {
+            TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX126X_GFSK_PREAMBLE_DETECT_16, detector);
+            rxStarts++;
+        }
+    }
+    TEST_ASSERT_GREATER_OR_EQUAL(2, rxStarts); // after setup, and after the send
+    config.lora = saved;
+    initRegion();
+}
+
 // The send check, real driver and real caller: a quiet channel is free, a strong signal is not, and a chip that silently
 // reset is set up again before anything is sent on its defaults.
 static void test_sx126x_interface_gfsk_send_check_finds_a_reset_chip()
@@ -270,5 +300,6 @@ static void runSx126xTests()
     RUN_TEST(test_sx126x_mode_commands_reach_the_chip);
     RUN_TEST(test_sx126x_interface_sets_the_chip_up_for_each_gfsk_preset);
     RUN_TEST(test_sx126x_interface_goes_from_lora_to_gfsk_and_back);
+    RUN_TEST(test_sx126x_interface_gfsk_listens_with_a_16_bit_detector_after_a_send);
     RUN_TEST(test_sx126x_interface_gfsk_send_check_finds_a_reset_chip);
 }

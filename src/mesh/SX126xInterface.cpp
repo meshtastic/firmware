@@ -662,10 +662,37 @@ int16_t SX126xInterface::startRxCommand()
                       wideLoraPreambleLengthDefault <= 2 * rxDutyCycleMinSymbols,
                   "a preamble longer than the duty cycle's wake window would really sleep, so this arm would no longer "
                   "be the continuous RX rxArmedContinuous claims");
-    RadioLibIrqFlags_t irqFlags = MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS;
     if (isFastModem())
-        irqFlags |= (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID); // what isActivelyReceiving() looks for in GFSK
-    return lora.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, irqFlags);
+        return startGfskRx();
+    return lora.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS);
+}
+
+int16_t SX126xInterface::startGfskRx()
+{
+    // lora.startReceive() in its two halves. Staging sends RadioLib's own packet params, whose preamble detector is as
+    // long as the whole preamble, so one bad bit there loses the frame. The datasheet (6.2.2.1) recommends 8 or 16 bits.
+    RadioModeConfig_t cfg = {};
+    cfg.receive.timeout = RADIOLIB_SX126X_RX_TIMEOUT_INF;
+    cfg.receive.irqFlags =
+        MESHTASTIC_RADIOLIB_IRQ_RX_FLAGS | (1UL << RADIOLIB_IRQ_SYNC_WORD_VALID); // what isActivelyReceiving() looks for
+    cfg.receive.irqMask = RADIOLIB_IRQ_RX_DEFAULT_MASK;
+    int16_t err = lora.stageMode(RADIOLIB_RADIO_MODE_RX, &cfg);
+    if (err != RADIOLIB_ERR_NONE)
+        return err;
+    // The rest is what setGfskFrame() gave RadioLib
+    const uint8_t packetParams[] = {0,
+                                    GFSK_PREAMBLE_BITS,
+                                    RADIOLIB_SX126X_GFSK_PREAMBLE_DETECT_16,
+                                    sizeof(FAST_SYNC_WORD) * 8,
+                                    RADIOLIB_SX126X_GFSK_ADDRESS_FILT_OFF,
+                                    RADIOLIB_SX126X_GFSK_PACKET_VARIABLE,
+                                    RADIOLIB_SX126X_MAX_PACKET_LENGTH,
+                                    RADIOLIB_SX126X_GFSK_CRC_2_BYTE_INV,
+                                    RADIOLIB_SX126X_GFSK_WHITENING_ON};
+    err = module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_PACKET_PARAMS, packetParams, sizeof(packetParams));
+    if (err != RADIOLIB_ERR_NONE)
+        return err;
+    return lora.launchMode();
 }
 
 #ifdef MESHTASTIC_RX_READOUT_TASK
